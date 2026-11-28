@@ -18,7 +18,8 @@ use crate::data::{DetailsData, DownloadAction, Loadable, ToastKind, ToastMessage
 use crate::fixtures::SessionSnapshot;
 use crate::focus::{FocusOutcome, FocusStore};
 use crate::nav::{nav_bar, NavState, Screen};
-use crate::routing::{activation_for, item_at, item_by_id, Activation};
+use crate::routing::{activation_for, item_at, item_by_id, Activation, PlayerControl};
+use crate::screens::playback::PlaybackView;
 use crate::service::{Request as ServiceRequest, Service, Update};
 use crate::theme;
 
@@ -92,6 +93,7 @@ fn apply_update(
     selected: Signal<Option<MediaItem>>,
     mut connect_status: Signal<Loadable<()>>,
     mut details: Signal<Option<DetailsData>>,
+    mut playback_view: Signal<PlaybackView>,
     toasts: Signal<Vec<ToastMessage>>,
     next_toast_id: Signal<u64>,
     nav: Signal<NavState>,
@@ -134,6 +136,25 @@ fn apply_update(
             details.set(Some(*found));
             open_details(nav, focus, selected, item);
         }
+        Update::PlaybackState(Some(view)) => {
+            let active = view.state_label != "idle"
+                && view.state_label != "ended"
+                && view.state_label != "failed";
+            playback_view.set(view);
+            if active && nav.read().current() != Screen::Player {
+                navigate_to(nav, focus, Screen::Player);
+            }
+        }
+        Update::PlaybackState(None) => {}
+        Update::Downloads(data) => {
+            snapshot.write().downloads = *data;
+        }
+        Update::Offline(data) => {
+            snapshot.write().offline = *data;
+        }
+        Update::DownloadNote(note) => {
+            push_toast(toasts, next_toast_id, ToastKind::Info, note);
+        }
         Update::Playback(message) => {
             push_toast(toasts, next_toast_id, ToastKind::Info, message);
         }
@@ -155,6 +176,7 @@ pub fn App() -> Element {
     let next_toast_id = use_signal(|| 1_u64);
     let mut connect_status = use_signal(|| Loadable::<()>::Ready(()));
     let details = use_signal(|| Option::<DetailsData>::None);
+    let playback_view = use_signal(PlaybackView::default);
     let service = use_signal(Service::start);
 
     // Drain service updates without blocking the render thread. 100 ms is imperceptible next to
@@ -171,6 +193,7 @@ pub fn App() -> Element {
                         selected,
                         connect_status,
                         details,
+                        playback_view,
                         toasts,
                         next_toast_id,
                         nav,
@@ -318,14 +341,19 @@ pub fn App() -> Element {
                 data: snapshot_view.downloads.clone(),
                 focus_id: current_focus.clone(),
                 layout: layout_mode,
-                on_action: move |(_job_id, action): (rustflix_domain::JobId, DownloadAction)|
-                    push_toast(
-                        toasts,
-                        next_toast_id,
-                        ToastKind::Info,
-                        format!("{} is not wired yet: the download manager lands next.", action.label()),
-                    ),
-                on_open_offline: move |_| navigate_to(nav, focus, Screen::Offline),
+                on_action: {
+                    let service = service_handle.clone();
+                    move |(job_id, action): (rustflix_domain::JobId, DownloadAction)| {
+                        service.send(ServiceRequest::DownloadAction { job_id, action });
+                    }
+                },
+                on_open_offline: {
+                    let service = service_handle.clone();
+                    move |_| {
+                        service.send(ServiceRequest::LoadOffline);
+                        navigate_to(nav, focus, Screen::Offline);
+                    }
+                },
             }
         },
         Screen::Offline => rsx! {
@@ -333,12 +361,10 @@ pub fn App() -> Element {
                 data: snapshot_view.offline.clone(),
                 focus_id: current_focus.clone(),
                 layout: layout_mode,
-                on_play: move |item: ItemId| push_toast(
-                    toasts,
-                    next_toast_id,
-                    ToastKind::Info,
-                    format!("Offline playback is not wired yet ({})", item.as_str()),
-                ),
+                on_play: {
+                    let service = service_handle.clone();
+                    move |item: ItemId| service.send(ServiceRequest::PlayOffline(item))
+                },
                 on_open_downloads: move |_| navigate_to(nav, focus, Screen::Downloads),
             }
         },
@@ -351,6 +377,43 @@ pub fn App() -> Element {
                 on_back: move |_| go_back(nav, focus, selected),
             }
         },
+        Screen::Player => {
+            let view = playback_view();
+            let service_playback = service_handle.clone();
+            rsx! {
+                crate::screens::playback::playback {
+                    view: view.clone(),
+                    focus_id: current_focus.clone(),
+                    layout: layout_mode,
+                    on_play_pause: move |_| {
+                        if view.is_playing {
+                            service_playback.send(ServiceRequest::Pause);
+                        } else {
+                            service_playback.send(ServiceRequest::Resume);
+                        }
+                    },
+                    on_seek_back: {
+                        let service = service_handle.clone();
+                        move |delta: i64| service.send(ServiceRequest::SeekTo((view.position_ticks + delta).max(0)))
+                    },
+                    on_seek_forward: {
+                        let service = service_handle.clone();
+                        move |delta: i64| service.send(ServiceRequest::SeekTo(view.position_ticks + delta))
+                    },
+                    on_stop: {
+                        let service = service_handle.clone();
+                        move |_| service.send(ServiceRequest::Stop)
+                    },
+                    on_back: {
+                        let service = service_handle.clone();
+                        move |_| {
+                            service.send(ServiceRequest::Pause);
+                            go_back(nav, focus, selected);
+                        }
+                    },
+                }
+            }
+        }
         Screen::Details => match selected
             .read()
             .clone()
@@ -378,12 +441,10 @@ pub fn App() -> Element {
                             let service = service_handle.clone();
                             move |item: ItemId| service.send(ServiceRequest::Play(item))
                         },
-                        on_download: move |_item: ItemId| push_toast(
-                            toasts,
-                            next_toast_id,
-                            ToastKind::Info,
-                            "Downloads are not available in this build yet.",
-                        ),
+                        on_download: {
+                            let service = service_handle.clone();
+                            move |item: ItemId| service.send(ServiceRequest::DownloadItem(item))
+                        },
                         on_episode: {
                             let service = service_handle.clone();
                             move |item: ItemId| service.send(ServiceRequest::Play(item))
@@ -449,6 +510,17 @@ pub fn App() -> Element {
                             ToastKind::Info,
                             format!("Queue action on row {index} is not wired yet."),
                         ),
+                        Activation::PlayerControl(control) => match control {
+                            PlayerControl::PlayPause => service_for_keys.send(ServiceRequest::Pause),
+                            PlayerControl::SeekBack => service_for_keys.send(ServiceRequest::SeekTo(
+                                (playback_view().position_ticks - 10 * 10_000_000).max(0),
+                            )),
+                            PlayerControl::SeekForward => service_for_keys.send(ServiceRequest::SeekTo(
+                                playback_view().position_ticks + 10 * 10_000_000,
+                            )),
+                            PlayerControl::Stop => service_for_keys.send(ServiceRequest::Stop),
+                            PlayerControl::Back => go_back(nav, focus, selected),
+                        },
                         Activation::None => {}
                     },
                     FocusOutcome::Back => go_back(nav, focus, selected),

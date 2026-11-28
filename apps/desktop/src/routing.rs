@@ -27,8 +27,20 @@ pub enum Activation {
     Download,
     /// Queue action on the download row at this index.
     DownloadRow(usize),
+    /// A transport control on the playback screen.
+    PlayerControl(PlayerControl),
     /// Nothing routable (form fields, settings controls).
     None,
+}
+
+/// Transport controls on the playback screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerControl {
+    PlayPause,
+    SeekBack,
+    SeekForward,
+    Stop,
+    Back,
 }
 
 /// Maps a focus id to the action `Enter` performs.
@@ -40,6 +52,16 @@ pub fn activation_for(id: &str) -> Activation {
         return match Screen::from_slug(slug) {
             Some(screen) => Activation::Navigate(screen),
             None => Activation::None,
+        };
+    }
+    if let Some(name) = id.strip_prefix("player.") {
+        return match name {
+            "play_pause" => Activation::PlayerControl(PlayerControl::PlayPause),
+            "seek_back" => Activation::PlayerControl(PlayerControl::SeekBack),
+            "seek_forward" => Activation::PlayerControl(PlayerControl::SeekForward),
+            "stop" => Activation::PlayerControl(PlayerControl::Stop),
+            "back" => Activation::PlayerControl(PlayerControl::Back),
+            _ => Activation::None,
         };
     }
     if id == ids::hero_play().as_str() || id == "details.play" {

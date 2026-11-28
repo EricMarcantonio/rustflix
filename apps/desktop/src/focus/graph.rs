@@ -130,6 +130,13 @@ pub fn focus_groups(screen: Screen) -> Vec<Vec<FocusId>> {
         Screen::Settings => (0..SETTINGS_SECTION_COUNT)
             .map(|index| vec![ids::settings_section(index)])
             .collect(),
+        Screen::Player => vec![vec![
+            ids::action("player", "seek_back"),
+            ids::action("player", "play_pause"),
+            ids::action("player", "seek_forward"),
+            ids::action("player", "stop"),
+            ids::action("player", "back"),
+        ]],
         Screen::Details => {
             let mut groups = vec![vec![
                 ids::action("details", "play"),
@@ -244,6 +251,7 @@ mod tests {
             Screen::Offline,
             Screen::Settings,
             Screen::Details,
+            Screen::Player,
         ] {
             let graph = screen_graph(screen);
             assert!(!graph.nodes().is_empty(), "{screen:?} has no focus nodes");

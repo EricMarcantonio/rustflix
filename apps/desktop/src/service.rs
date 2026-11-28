@@ -13,7 +13,8 @@ use rustflix_domain::{ItemId, MediaKind};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::data::{
-    ConnectRequest, DetailsData, FilterChip, HomeData, LibraryData, Loadable, RowState, SearchData,
+    ConnectRequest, DetailsData, DownloadAction, DownloadsData, FilterChip, HomeData, LibraryData,
+    Loadable, OfflineData, RowState, SearchData,
 };
 
 /// Work the UI asks the service layer to perform.
@@ -21,7 +22,9 @@ use crate::data::{
 pub enum Request {
     Connect(ConnectRequest),
     LoadHome,
-    LoadLibrary { kind: MediaKind },
+    LoadLibrary {
+        kind: MediaKind,
+    },
     Search(String),
     OpenItem(ItemId),
     Play(ItemId),
@@ -29,6 +32,18 @@ pub enum Request {
     Resume,
     SeekTo(i64),
     Stop,
+    /// Downloads the server's original file for this item.
+    DownloadItem(ItemId),
+    LoadDownloads,
+    DownloadAction {
+        job_id: rustflix_domain::JobId,
+        action: DownloadAction,
+    },
+    LoadOffline,
+    /// Plays a downloaded file with no network access.
+    PlayOffline(ItemId),
+    /// Polls playback state, the download queue and pending download events.
+    PollStatus,
 }
 
 /// Screen-ready result of one request.
@@ -41,7 +56,11 @@ pub enum Update {
     Library { kind: MediaKind, data: LibraryData },
     Search { query: String, data: SearchData },
     Details(Box<DetailsData>),
+    PlaybackState(Option<crate::screens::playback::PlaybackView>),
     Playback(String),
+    Downloads(Box<DownloadsData>),
+    Offline(Box<OfflineData>),
+    DownloadNote(String),
     Error(String),
 }
 
@@ -259,6 +278,64 @@ async fn dispatch(core: &AppCore, request: Request, updates: &std::sync::mpsc::S
                 let _ = updates.send(Update::Playback(err.user_message()));
             }
         },
+        Request::PollStatus => {
+            let view = core.playback_snapshot().await.map(playback_view);
+            let _ = updates.send(Update::PlaybackState(view));
+            for event in core.drain_download_events() {
+                if let Some(note) = download_note(&event) {
+                    let _ = updates.send(Update::DownloadNote(note));
+                }
+            }
+            send_downloads(core, updates);
+        }
+        Request::DownloadItem(item_id) => match core.enqueue_download(&item_id).await {
+            Ok(job) => {
+                let _ = updates.send(Update::DownloadNote(format!("Queued download {job}.")));
+            }
+            Err(err) => {
+                let _ = updates.send(Update::DownloadNote(err.user_message()));
+            }
+        },
+        Request::LoadDownloads => send_downloads(core, updates),
+        Request::DownloadAction { job_id, action } => {
+            let result = match action {
+                DownloadAction::Pause => core.pause_download(job_id).await,
+                DownloadAction::Resume => core.resume_download(job_id).await,
+                DownloadAction::Cancel => core.cancel_download(job_id).await,
+                DownloadAction::Retry => core.retry_download(job_id).await,
+                DownloadAction::Remove => core.remove_download(job_id, false).await,
+            };
+            let note = match result {
+                Ok(()) => format!("{} applied.", action.label()),
+                Err(err) => err.user_message(),
+            };
+            let _ = updates.send(Update::DownloadNote(note));
+            send_downloads(core, updates);
+        }
+        Request::PlayOffline(item_id) => match core.play_offline(&item_id).await {
+            Ok(()) => {
+                let _ = updates.send(Update::Playback("Playing from local storage…".to_owned()));
+            }
+            Err(err) => {
+                let _ = updates.send(Update::Playback(err.user_message()));
+            }
+        },
+        Request::LoadOffline => {
+            let data = match core.offline_items() {
+                Ok(items) => {
+                    let used = items.iter().map(|item| item.size_bytes).sum();
+                    OfflineData {
+                        items: Loadable::Ready(items),
+                        used_bytes: used,
+                    }
+                }
+                Err(err) => OfflineData {
+                    items: Loadable::failed(err.user_message()),
+                    used_bytes: 0,
+                },
+            };
+            let _ = updates.send(Update::Offline(Box::new(data)));
+        }
         Request::Stop => match core.stop_playback().await {
             Ok(()) => {
                 let _ = updates.send(Update::Playback("Stopped".to_owned()));
@@ -267,6 +344,57 @@ async fn dispatch(core: &AppCore, request: Request, updates: &std::sync::mpsc::S
                 let _ = updates.send(Update::Playback(err.user_message()));
             }
         },
+    }
+}
+
+fn send_downloads(core: &AppCore, updates: &std::sync::mpsc::Sender<Update>) {
+    let jobs = core.download_jobs();
+    let (used, free) = core.download_storage();
+    let _ = updates.send(Update::Downloads(Box::new(DownloadsData {
+        jobs: Loadable::Ready(jobs),
+        used_bytes: used,
+        total_bytes: used.saturating_add(free),
+    })));
+}
+
+/// Turns a download event into a short, token-free line for the toast host.
+pub fn download_note(event: &rustflix_domain::DownloadEvent) -> Option<String> {
+    match event {
+        rustflix_domain::DownloadEvent::Queued { item_name, .. } => {
+            Some(format!("Queued {item_name}."))
+        }
+        rustflix_domain::DownloadEvent::StateChanged { state, .. } => {
+            Some(format!("Download {}.", state.label().to_lowercase()))
+        }
+        rustflix_domain::DownloadEvent::Progress { progress, .. } => progress
+            .fraction()
+            .map(|fraction| format!("Downloading {:.0}%", fraction * 100.0)),
+        rustflix_domain::DownloadEvent::Completed { offline, .. } => {
+            Some(format!("Downloaded {}.", offline.display_name()))
+        }
+        rustflix_domain::DownloadEvent::Failed { reason, .. } => {
+            Some(format!("Download failed: {reason}"))
+        }
+        rustflix_domain::DownloadEvent::Removed { .. } => Some("Download removed.".to_owned()),
+    }
+}
+
+/// Maps a controller snapshot to the playback screen's view model.
+pub fn playback_view(
+    snapshot: rustflix_app_core::PlaybackSnapshot,
+) -> crate::screens::playback::PlaybackView {
+    let item_title = snapshot
+        .current
+        .as_ref()
+        .map(|current| current.title.clone())
+        .unwrap_or_else(|| "Nothing playing".to_owned());
+    crate::screens::playback::PlaybackView {
+        title: item_title,
+        state_label: snapshot.state.label().to_owned(),
+        position_ticks: snapshot.position_ticks,
+        duration_ticks: snapshot.duration_ticks,
+        is_playing: matches!(snapshot.state, rustflix_domain::PlaybackState::Playing),
+        warning: snapshot.warning,
     }
 }
 

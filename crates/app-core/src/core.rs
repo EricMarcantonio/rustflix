@@ -101,6 +101,8 @@ struct Inner {
     libraries: rustflix_storage::LibraryRepo,
     media: MediaCacheRepo,
     settings: SettingsRepo,
+    download_repo: rustflix_storage::DownloadRepo,
+    downloads: crate::downloads::Downloads,
     credentials: Arc<dyn CredentialStore>,
     device: DeviceInfo,
     active: RwLock<Option<ActiveSession>>,
@@ -121,11 +123,19 @@ impl AppCore {
         let settings = SettingsRepo::new(db.clone());
         let device_id = device_id(&settings)?;
         let device = DeviceInfo::new(CLIENT_NAME, hostname(), device_id, CLIENT_VERSION);
+        let download_repo = rustflix_storage::DownloadRepo::new(db.clone());
+        let downloads = crate::downloads::Downloads::new(
+            paths.download_dir.clone(),
+            rustflix_storage::SqliteDownloadStore::shared(download_repo.clone()),
+            reqwest::Client::new(),
+        );
         let inner = Inner {
             profiles: ServerProfileRepo::new(db.clone()),
             libraries: rustflix_storage::LibraryRepo::new(db.clone()),
             media: MediaCacheRepo::new(db),
             settings,
+            download_repo,
+            downloads,
             credentials: Arc::new(FileCredentialStore::new(paths.data_dir.clone())),
             paths,
             device,
@@ -144,6 +154,14 @@ impl AppCore {
 
     pub fn paths(&self) -> &AppPaths {
         &self.inner.paths
+    }
+
+    pub(crate) fn inner_downloads(&self) -> &crate::downloads::Downloads {
+        &self.inner.downloads
+    }
+
+    pub(crate) fn inner_download_repo(&self) -> &rustflix_storage::DownloadRepo {
+        &self.inner.download_repo
     }
 
     pub fn device(&self) -> &DeviceInfo {
@@ -536,6 +554,27 @@ impl AppCore {
     pub async fn playback_snapshot(&self) -> Option<PlaybackSnapshot> {
         let guard = self.inner.playback.lock().await;
         guard.as_ref().map(PlaybackController::snapshot)
+    }
+
+    /// Plays a downloaded file with no network access at all.
+    pub async fn play_offline(&self, item_id: &ItemId) -> Result<(), AppError> {
+        let Some(item) = self.offline_item(item_id)? else {
+            return Err(AppError::InvalidInput {
+                field: "offline item",
+                message: "that item is not downloaded".to_owned(),
+            });
+        };
+        let request = crate::playback::offline_request(
+            item.item_id.clone(),
+            item.display_name(),
+            item.file_path.clone(),
+            item.run_time_ticks,
+            item.resume_position_ticks,
+        );
+        let mut guard = self.inner.playback.lock().await;
+        let controller = guard.as_mut().ok_or(AppError::NoPlaybackEngine)?;
+        controller.play(request).await?;
+        Ok(())
     }
 
     pub async fn start_playback(&self, prepared: PreparedPlayback) -> Result<(), AppError> {

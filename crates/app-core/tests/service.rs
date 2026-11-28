@@ -339,3 +339,115 @@ async fn plain_http_requires_explicit_acknowledgement() {
             || err.user_message().contains("http")
     );
 }
+
+#[tokio::test]
+async fn download_round_trip_persists_a_job_and_an_offline_entry() {
+    let server = MockServer::start().await;
+    let media: &str = "fake-mkv-bytes-for-the-download-test";
+    server
+        .route(
+            "GET",
+            "/System/Info/Public",
+            MockResponse::json(
+                200,
+                json!({ "ServerName": "Ferrofin", "Version": "10.9.0" }),
+            ),
+        )
+        .route("GET", "/System/Ping", MockResponse::text(200, "Pong"))
+        .route(
+            "POST",
+            "/Users/AuthenticateByName",
+            MockResponse::json(
+                200,
+                json!({ "AccessToken": "t", "User": { "Id": "u", "Name": "eric" } }),
+            ),
+        )
+        .route(
+            "GET",
+            "/Items/movie-1",
+            MockResponse::json(
+                200,
+                json!({
+                    "Id": "movie-1",
+                    "Name": "Arrival",
+                    "Type": "Movie",
+                    "RunTimeTicks": 6_000_000_000_i64,
+                    "MediaSources": [{
+                        "Id": "src-1",
+                        "Container": "mkv",
+                        "Size": media.len(),
+                        "SupportsDirectPlay": true,
+                        "MediaStreams": [{ "Index": 0, "Type": "Video", "Codec": "h264" }]
+                    }]
+                }),
+            ),
+        )
+        .route(
+            "GET",
+            "/Items/movie-1/Download",
+            MockResponse::new(200, "application/octet-stream", media),
+        );
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = AppCore::open(AppPaths::from_root(dir.path().join("app")))
+        .await
+        .unwrap();
+    core.connect(ConnectRequest::new(server.base_url(), "eric", "pw").allow_insecure_http(true))
+        .await
+        .unwrap();
+
+    let job_id = core
+        .enqueue_download(&rustflix_domain::ItemId::new("movie-1"))
+        .await
+        .expect("queue a download");
+
+    // Wait for the worker to finish; the manager runs its own task.
+    let mut completed = false;
+    for _ in 0..100 {
+        let jobs = core.download_jobs();
+        if jobs
+            .iter()
+            .any(|job| job.id == job_id && job.state == rustflix_domain::DownloadState::Completed)
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed,
+        "download did not complete: {:?}",
+        core.download_jobs()
+    );
+
+    let offline = core.offline_items().unwrap();
+    assert_eq!(offline.len(), 1);
+    assert_eq!(offline[0].size_bytes as usize, media.len());
+    let contents = std::fs::read_to_string(&offline[0].file_path).unwrap();
+    assert_eq!(contents, media);
+    assert!(offline[0]
+        .file_path
+        .starts_with(core.paths().download_dir()));
+
+    // Duplicate enqueue returns the existing job instead of downloading twice.
+    let again = core
+        .enqueue_download(&rustflix_domain::ItemId::new("movie-1"))
+        .await
+        .unwrap();
+    assert_eq!(again, job_id);
+
+    // Offline playback resolves a local source; without an engine it fails explicitly.
+    let err = core
+        .play_offline(&rustflix_domain::ItemId::new("movie-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, rustflix_app_core::AppError::NoPlaybackEngine));
+
+    // Removing with `delete_file` deletes only the app-owned file.
+    assert!(core
+        .delete_offline(&rustflix_domain::ItemId::new("movie-1"), true)
+        .await
+        .unwrap());
+    assert!(!offline[0].file_path.exists());
+    assert!(core.offline_items().unwrap().is_empty());
+}

@@ -35,7 +35,7 @@ auth  api   storage  downloads   playback-core
 | `domain` | ids, `MediaItem`, `MediaSource`, streams, progress, `ServerProfile`, download + playback **contract types**, capability types, `DomainError` | UI, HTTP, SQL, platform |
 | `ferrofin-api` | typed HTTP client, wire models, endpoint paths, pagination, `ApiError` | UI, storage, playback engines |
 | `auth` | login/logout workflow, token lifecycle, `CredentialStore` trait + file fallback | UI, storage SQL |
-| `storage` | SQLite migrations, repositories, download/offline/metadata persistence | UI, HTTP |
+| `storage` | SQLite migrations, repositories, download/offline/metadata persistence, `DownloadStore` adapter | UI, HTTP |
 | `downloads` | queue, resumable streamed transfer, safe paths, offline catalog, reconciliation | UI, engines |
 | `playback-core` | playback state machine, queue, source selection, session reporting | UI, concrete engines |
 | `app-core` | use cases, orchestration, `AppEvent`, `AppError` | Dioxus components |

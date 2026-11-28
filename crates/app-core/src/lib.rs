@@ -6,13 +6,16 @@
 #![forbid(unsafe_code)]
 
 pub mod core;
+pub mod downloads;
 pub mod error;
 pub mod home;
 pub mod paths;
 pub mod playback;
 
 pub use core::{now_unix, AppCore, ConnectRequest, ConnectedServer, PAGE_SIZE, POSTER_WIDTH};
+pub use downloads::Downloads;
 pub use error::AppError;
 pub use home::{HomeSection, HomeSections, SectionError};
 pub use paths::AppPaths;
 pub use playback::{offline_request, select_source_plan, ApiSessionReporter, PreparedPlayback};
+pub use rustflix_playback_core::PlaybackSnapshot;

@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_BUILD_JOBS: 2
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headers:
+    name: format + dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      - name: deny wildcard / git dependencies
+        run: |
+          if grep -RnE '(version|git)\s*=\s*"\*"' --include=Cargo.toml .; then
+            echo "wildcard dependency versions are not allowed"; exit 1
+          fi
+
+  core:
+    name: core crates (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: clippy (all crates except the GPU UI)
+        run: cargo clippy --workspace --exclude rustflix-desktop --all-targets -- -D warnings
+      - name: tests (scoped, no GPU required)
+        run: cargo test --workspace --exclude rustflix-desktop
+
+  desktop:
+    name: native UI shell (macos)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rustflix-desktop --all-targets -- -D warnings
+      - run: cargo test -p rustflix-desktop
+      - run: cargo build -p rustflix-desktop

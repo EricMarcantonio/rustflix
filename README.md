@@ -12,7 +12,15 @@ Cross-platform Jellyfin-compatible media client with a single shared Rust codeba
 
 ## Status
 
-Milestones and verification live in [`docs/STATUS.md`](docs/STATUS.md). Do not treat a
+Milestones and verification live in [`docs/STATUS.md`](docs/STATUS.md).
+
+Working today: server connect/sign-in, token storage, home rows (continue watching / recent
+movies / recent episodes) with per-row errors, libraries, search, details, the download queue and
+offline catalogue, and the playback controller/state machine behind a player screen.
+
+Not working yet: no playback engine is attached (ADR-0003 is still `proposed` and blocked on the
+libmpv licensing decision), so the player reports that honestly; series/season browsing returns an
+empty season list; keyboard events are not delivered by `dioxus-native` 0.7.10 (mouse/touch works). Do not treat a
 milestone as done unless the status file records the commands that verified it.
 
 ## Workspace

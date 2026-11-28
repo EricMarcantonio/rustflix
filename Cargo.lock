@@ -4878,6 +4878,7 @@ dependencies = [
 name = "rustflix-app-core"
 version = "0.1.0"
 dependencies = [
+ "reqwest 0.13.5",
  "rustflix-auth",
  "rustflix-domain",
  "rustflix-downloads",
@@ -4982,10 +4983,12 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "rustflix-domain",
+ "rustflix-downloads",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
  "uuid",

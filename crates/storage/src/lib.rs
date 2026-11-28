@@ -7,6 +7,7 @@
 
 pub mod db;
 pub mod download_repo;
+pub mod download_store;
 pub mod error;
 pub mod library_repo;
 pub mod media_repo;
@@ -16,6 +17,7 @@ pub mod settings_repo;
 
 pub use db::Database;
 pub use download_repo::DownloadRepo;
+pub use download_store::SqliteDownloadStore;
 pub use error::StorageError;
 pub use library_repo::{LibraryRecord, LibraryRepo};
 pub use media_repo::MediaCacheRepo;
