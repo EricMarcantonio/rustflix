@@ -1,0 +1,20 @@
+[package]
+name = "rustflix-auth"
+description = "Authentication workflows and token lifecycle for RustFlix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustflix-domain = { workspace = true }
+rustflix-ferrofin-api = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

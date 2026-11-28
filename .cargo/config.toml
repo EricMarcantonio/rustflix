@@ -1,0 +1,7 @@
+# Conservative defaults for a 16 GB development machine.
+# ADR-0008 documents the build-concurrency / memory policy.
+[build]
+jobs = 2
+
+[env]
+CARGO_NET_RETRY = "3"
