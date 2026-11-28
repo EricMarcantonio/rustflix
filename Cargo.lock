@@ -4935,12 +4935,8 @@ dependencies = [
 name = "rustflix-downloads"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "futures-util",
  "reqwest 0.13.5",
  "rustflix-domain",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

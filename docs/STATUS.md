@@ -21,7 +21,7 @@ and passed on the recorded host — never an assumption.
 |---|---|---|
 | M0 workspace foundation | **verified** | checkpoint C1 below (fmt, clippy, workspace tests); `dioxus-native` shell links |
 | M1 Ferrofin connect/auth | **implemented, mock-verified** | `crates/app-core/tests/service.rs`, `crates/auth/tests/auth_flow.rs`; live server **not** available on this host |
-| M2 browse libraries/media | **implemented, mock-verified** | `service.rs` tests: views/items/latest/resume/search/details/cache; season browser not implemented yet |
+| M2 browse libraries/media | **implemented; season tree not mock-covered** | `service.rs` tests: views/items/latest/resume/search/details/cache. Season/episode fetching added (`AppCore::series_children`, `season_episodes`); the loopback mock router matches on path only, so the two `/Items` queries cannot be distinguished in a test — verified by inspection + pure mapping test, not end-to-end |
 | M3 home + visual polish | **implemented (UI), mock-verified** | `home_data()` mapping + per-section errors; screens render but were never displayed (headless host) |
 | M4 playback proof | **blocked / spike done, UI ready** | `docs/ADR/0003-playback-engine.md` (proposed); controller + player screen wired; no engine crate and no mpv/GStreamer on host |
 | M5 downloads/offline | **verified end-to-end (mock server)** | `download_round_trip_persists_a_job_and_an_offline_entry`: queue → stream to `.part` → atomic promote → offline catalogue → delete file. Not yet exercised against a live server |
@@ -67,6 +67,20 @@ New in this checkpoint: `SqliteDownloadStore` (storage implements the downloads 
 `DownloadStore`), `AppCore` download/offline API, download + offline queue wiring in the desktop
 service bridge, and a player screen with transport controls (`screens/playback.rs`).
 
+### C4 — series browser + dependency hygiene (2026-11-28)
+
+```
+cargo fmt --all -- --check                                     PASS
+cargo clippy --workspace --all-targets -- -D warnings          PASS
+cargo test -p rustflix-desktop -p rustflix-app-core            PASS (46 + 10 + 8, 1 ignored live test)
+cargo build -p rustflix-desktop                                PASS (links, 126 MB debug binary)
+cargo test -p rustflix-downloads                               PASS after dropping four unused deps
+```
+
+Added: `AppCore::series_children` / `season_episodes` with explicit bounds (20 seasons, 200
+episodes per season), details screen population, and removal of unused `serde`, `serde_json`,
+`futures-util`, `bytes` dependencies from the downloads crate.
+
 **Observed flake:** `crates/downloads` has timing-sensitive transfer tests that failed once when
 the whole workspace ran under full parallel load; three consecutive scoped runs and two later
 workspace runs passed. Tracked as a flake to harden (widen timing tolerances) rather than a
@@ -90,8 +104,9 @@ cargo clippy --workspace --all-targets -- -D warnings   PASS
 - **No playback engine**: `crates/playback-core` has the controller, state machine and session
   reporting, but nothing implements `PlaybackEngine`. `AppCore::start_playback` returns
   `NoPlaybackEngine` and the UI reports it honestly.
-- **Series season/episode browser** returns an empty season list from `service.rs`
-  (`Update::Details`); the details screen renders it as empty rather than pretending.
+- **Series season/episode fetching** is implemented and bounded, but the loopback mock router is
+  path-only, so the season/episode `/Items` queries are not covered by an end-to-end test. A live
+  server run (or a query-aware mock) is needed before calling it verified.
 - **Keyboard input on `dioxus-native` 0.7.10** does not deliver `KeyboardEvent`s; the focus graph
   is unit-tested and every control is also clickable. Re-check on renderer upgrade.
 - Design fixtures remain reachable only in `debug` builds and are labelled `design_fixture_*`;
