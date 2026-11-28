@@ -37,6 +37,7 @@ pub fn media_item(dto: &wire::BaseItemDto) -> Option<MediaItem> {
         .map(user_item_data)
         .unwrap_or_default();
     item.is_folder = dto.is_folder.unwrap_or_else(|| kind.is_container());
+    item.collection_type = dto.collection_type.clone();
     item.media_sources = media_sources(&dto.media_sources);
     Some(item)
 }

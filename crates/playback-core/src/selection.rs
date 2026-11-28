@@ -124,7 +124,10 @@ mod tests {
         s.supports_transcoding = true;
         assert!(select_plan(&s, &caps()).is_none(), "no transcoding url");
         s.transcoding_url = Some("/videos/x/master.m3u8".into());
-        assert_eq!(select_plan(&s, &caps()).unwrap().mode, PlaybackMode::Transcode);
+        assert_eq!(
+            select_plan(&s, &caps()).unwrap().mode,
+            PlaybackMode::Transcode
+        );
     }
 
     #[test]
@@ -134,7 +137,10 @@ mod tests {
         s.supports_direct_stream = false;
         s.supports_transcoding = true;
         s.transcoding_url = Some("/v.m3u8".into());
-        assert_eq!(select_plan(&s, &caps()).unwrap().mode, PlaybackMode::Transcode);
+        assert_eq!(
+            select_plan(&s, &caps()).unwrap().mode,
+            PlaybackMode::Transcode
+        );
     }
 
     #[test]
@@ -144,7 +150,10 @@ mod tests {
         s.supports_direct_stream = false;
         s.transcoding_url = Some("/v.m3u8".into());
         s.supports_transcoding = true;
-        assert_eq!(select_plan(&s, &caps()).unwrap().mode, PlaybackMode::Transcode);
+        assert_eq!(
+            select_plan(&s, &caps()).unwrap().mode,
+            PlaybackMode::Transcode
+        );
     }
 
     #[test]

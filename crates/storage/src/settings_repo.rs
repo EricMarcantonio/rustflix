@@ -58,12 +58,14 @@ impl SettingsRepo {
         };
         match raw {
             None => Ok(None),
-            Some(raw) => serde_json::from_str(&raw)
-                .map(Some)
-                .map_err(|err| StorageError::Invalid {
-                    field: "setting",
-                    message: err.to_string(),
-                }),
+            Some(raw) => {
+                serde_json::from_str(&raw)
+                    .map(Some)
+                    .map_err(|err| StorageError::Invalid {
+                        field: "setting",
+                        message: err.to_string(),
+                    })
+            }
         }
     }
 
@@ -85,10 +87,11 @@ mod tests {
     fn settings_round_trip_and_overwrite() {
         let db = Database::open_in_memory().unwrap();
         let repo = SettingsRepo::new(db);
-        assert_eq!(repo.get::<bool>(keys::APPEARANCE_REDUCED_MOTION).unwrap(), None);
-        assert!(!repo
-            .get_or(keys::APPEARANCE_REDUCED_MOTION, false)
-            .unwrap());
+        assert_eq!(
+            repo.get::<bool>(keys::APPEARANCE_REDUCED_MOTION).unwrap(),
+            None
+        );
+        assert!(!repo.get_or(keys::APPEARANCE_REDUCED_MOTION, false).unwrap());
 
         repo.set(keys::APPEARANCE_REDUCED_MOTION, &true).unwrap();
         assert_eq!(

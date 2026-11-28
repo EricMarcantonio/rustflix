@@ -145,7 +145,11 @@ impl PlaybackController {
 
     /// Queues an item to play after the current one ends.
     pub fn enqueue(&mut self, item: QueuedItem) {
-        if !self.queue.iter().any(|queued| queued.item_id == item.item_id) {
+        if !self
+            .queue
+            .iter()
+            .any(|queued| queued.item_id == item.item_id)
+        {
             self.queue.push_back(item);
         }
     }
@@ -379,9 +383,18 @@ impl PlaybackController {
         self.handle.events.recv().await
     }
 
+    /// Drains one already-queued engine event without awaiting. Used by the UI pump so a
+    /// render tick never blocks on the engine.
+    pub fn try_next_event(&mut self) -> Option<PlaybackEvent> {
+        self.handle.events.try_recv().ok()
+    }
+
     async fn report<F>(&mut self, call: F)
     where
-        F: for<'a> FnOnce(&'a dyn SessionReporter, PlaySessionReport) -> crate::session::ReporterFuture<'a>,
+        F: for<'a> FnOnce(
+            &'a dyn SessionReporter,
+            PlaySessionReport,
+        ) -> crate::session::ReporterFuture<'a>,
     {
         let (current, state, position) = match &self.current {
             Some(current) => (current.clone(), self.state.clone(), self.position),
@@ -419,7 +432,7 @@ mod tests {
     struct Fixture {
         controller: PlaybackController,
         commands: mpsc::Receiver<PlaybackCommand>,
-        events: mpsc::Sender<PlaybackEvent>,
+        _events: mpsc::Sender<PlaybackEvent>,
         reporter: Arc<RecordingReporter>,
     }
 
@@ -434,7 +447,7 @@ mod tests {
         Fixture {
             controller,
             commands,
-            events,
+            _events: events,
             reporter,
         }
     }
@@ -447,6 +460,7 @@ mod tests {
                 item_id: ItemId::new(id),
                 media_source_id: "src-1".into(),
                 url: url::Url::parse("https://media.local/Videos/a/stream?static=true").unwrap(),
+                headers: Vec::new(),
             },
             mode: PlaybackMode::DirectPlay,
             start_position_ticks: 500,
@@ -503,10 +517,13 @@ mod tests {
         f.controller.play(request("a")).await.unwrap();
         f.commands.recv().await.unwrap();
         assert_eq!(f.controller.seek_to(20_000).await.unwrap(), 10_000);
-        assert_eq!(f.controller.seek_to(-1).await.unwrap_err(), PlaybackError::InvalidSeek {
-            requested_ticks: -1,
-            duration_ticks: Some(10_000)
-        });
+        assert_eq!(
+            f.controller.seek_to(-1).await.unwrap_err(),
+            PlaybackError::InvalidSeek {
+                requested_ticks: -1,
+                duration_ticks: Some(10_000)
+            }
+        );
         assert!(matches!(
             f.commands.recv().await.unwrap(),
             PlaybackCommand::SeekTo(10_000)
@@ -543,8 +560,10 @@ mod tests {
             .unwrap();
         f.controller.pause().await.unwrap();
         assert_eq!(f.controller.state(), &PlaybackState::Paused);
-        let reports = f.reporter.progress.lock().unwrap();
-        assert!(reports.last().unwrap().is_paused);
+        {
+            let reports = f.reporter.progress.lock().unwrap();
+            assert!(reports.last().unwrap().is_paused);
+        }
         f.commands.recv().await.unwrap();
         assert!(matches!(
             f.commands.recv().await.unwrap(),

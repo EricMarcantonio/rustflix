@@ -36,7 +36,9 @@ impl PlaybackError {
     pub fn user_message(&self) -> String {
         match self {
             Self::NotPlaying => "Nothing is playing right now.".to_owned(),
-            Self::IllegalTransition { .. } => "That playback action is not available yet.".to_owned(),
+            Self::IllegalTransition { .. } => {
+                "That playback action is not available yet.".to_owned()
+            }
             Self::NoCompatibleSource { .. } => {
                 "The server did not offer a stream this device can play.".to_owned()
             }

@@ -31,6 +31,7 @@ pub mod format;
 pub mod nav;
 pub mod routing;
 pub mod screens;
+pub mod service;
 pub mod theme;
 
 pub use app::{App, WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH};

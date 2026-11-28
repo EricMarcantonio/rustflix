@@ -67,10 +67,10 @@ impl MediaCacheRepo {
     ) -> Result<Option<MediaItem>, StorageError> {
         let payload: Option<String> = {
             let conn = self.db.connection()?;
-            let mut stmt = conn.prepare(
-                "SELECT payload FROM media_items WHERE server_id = ?1 AND item_id = ?2",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![server_id.to_string(), item_id.as_str()])?;
+            let mut stmt = conn
+                .prepare("SELECT payload FROM media_items WHERE server_id = ?1 AND item_id = ?2")?;
+            let mut rows =
+                stmt.query(rusqlite::params![server_id.to_string(), item_id.as_str()])?;
             match rows.next()? {
                 Some(row) => Some(row.get(0)?),
                 None => None,
@@ -157,7 +157,10 @@ mod tests {
 
         assert_eq!(repo.get(server, &a.id).unwrap(), Some(a.clone()));
         let many = repo
-            .get_many(server, &[b.id.clone(), ItemId::new("missing"), a.id.clone()])
+            .get_many(
+                server,
+                &[b.id.clone(), ItemId::new("missing"), a.id.clone()],
+            )
             .unwrap();
         assert_eq!(many, vec![b, a.clone()]);
         assert!(repo.get(ServerId::new(), &a.id).unwrap().is_none());

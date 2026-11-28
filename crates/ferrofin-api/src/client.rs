@@ -352,9 +352,9 @@ impl FerrofinClientBuilder {
     }
 }
 
-/// Typed Jellyfin-compatible HTTP client. Cheap to clone-free: build one per server profile
-/// and share it; `reqwest::Client` already owns the connection pool.
-#[derive(Debug)]
+/// Typed Jellyfin-compatible HTTP client. Cheap to clone (`reqwest::Client` owns a shared
+/// connection pool), so it can be held by both the session and the session reporter.
+#[derive(Clone, Debug)]
 pub struct FerrofinClient {
     base: Url,
     http: Client,

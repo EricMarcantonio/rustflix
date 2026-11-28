@@ -24,3 +24,5 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Exposes the loopback mock HTTP server so service tests speak real HTTP.
+rustflix-ferrofin-api = { workspace = true, features = ["testing"] }

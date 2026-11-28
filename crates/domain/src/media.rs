@@ -126,6 +126,9 @@ pub struct MediaItem {
     pub backdrop_image_tags: Vec<String>,
     pub user_data: UserItemData,
     pub is_folder: bool,
+    /// `CollectionType` for library views (`movies`, `tvshows`, …). `None` for ordinary items.
+    #[serde(default)]
+    pub collection_type: Option<String>,
     #[serde(default)]
     pub media_sources: Vec<MediaSource>,
 }
@@ -152,6 +155,7 @@ impl MediaItem {
             backdrop_image_tags: Vec::new(),
             user_data: UserItemData::default(),
             is_folder: kind.is_container(),
+            collection_type: None,
             media_sources: Vec::new(),
         }
     }

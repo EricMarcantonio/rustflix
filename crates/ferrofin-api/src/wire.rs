@@ -143,6 +143,8 @@ pub struct BaseItemDto {
     pub backdrop_image_tags: Vec<String>,
     pub user_data: Option<UserItemDataDto>,
     pub is_folder: Option<bool>,
+    /// `CollectionType` on library views (`movies`, `tvshows`, …).
+    pub collection_type: Option<String>,
     pub media_sources: Vec<MediaSourceInfo>,
     pub media_streams: Vec<MediaStream>,
 }
