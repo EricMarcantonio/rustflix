@@ -18,3 +18,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# `features = ["testing"]` exposes the loopback mock HTTP server, so this crate's tests speak to
+# the real client code instead of a hand-written stub.
+rustflix-ferrofin-api = { workspace = true, features = ["testing"] }
+serde_json = { workspace = true }
