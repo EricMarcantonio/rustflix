@@ -1,0 +1,15 @@
+# Spike probe — NOT a workspace member.
+#
+# `[workspace]` is intentionally empty so cargo does not treat this directory as
+# part of the RustFlix workspace (ADR-0003 spike, task T4). The root workspace
+# `members` list is the authority and does not include `spikes/**`.
+[workspace]
+
+[package]
+name = "mpv-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libmpv2 = "7"
