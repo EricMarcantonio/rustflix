@@ -36,7 +36,7 @@ and passed on the recorded host — never an assumption.
 | T1 UI/Foundation | `agent/ui-foundation` | `.agent-worktrees/ui-foundation` | merged (`59bb49f`) + wired to app-core on `main` | `719ee11` | 44 tests | renderer has no keyboard events | TV/focus polish |
 | T2 API/Auth | `agent/api-auth` | `.agent-worktrees/api-auth` | merged (`d25ecf1`) | `b55adf0` | 72 + 9 + 6 tests | no live Ferrofin | verify legacy routes if a 10.8 server is targeted |
 | T3 Downloads | `agent/downloads` | `.agent-worktrees/downloads` | in progress (transfer + manager, tests) | — | running | turn budget | merge after green |
-| T4 Playback spike | `agent/playback-spike` | `.agent-worktrees/playback-spike` | completed, **not merged** (branch pushed by agent) | `f9217c3` | research only | GPL/licensing decision for libmpv; no media/display | coordinator review of ADR-0003 |
+| T4 Playback spike | `agent/playback-spike` | `.agent-worktrees/playback-spike` | merged (docs + probes) | `f9217c3` | research only | GPL/licensing decision for libmpv; no media/display | licensing decision, then engine crate |
 
 ## Integration checkpoints
 

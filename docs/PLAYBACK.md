@@ -33,3 +33,11 @@ as HTML, never executed. Burned-in subtitles require transcoding (documented lim
 ## Unverified
 
 Everything above is contract-level until M4 records a real playback run in `STATUS.md`.
+
+## Licensing note (from ADR-0003)
+
+A default libmpv build is **GPLv2+**, which is incompatible with this project's MIT licence for
+distribution. Any shipped desktop engine must either use an LGPL `-Dgpl=false` libmpv build (which
+drops GPL-only features) or choose a differently licensed engine. This decision is **open** and
+blocks engine implementation; it is recorded here so the constraint is not discovered at release
+time.
