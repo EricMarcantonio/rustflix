@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use rustflix_auth::AuthError;
 use rustflix_domain::DomainError;
+use rustflix_downloads::DownloadError;
 use rustflix_ferrofin_api::ApiError;
 use rustflix_playback_core::PlaybackError;
 use rustflix_storage::StorageError;
@@ -19,11 +20,15 @@ pub enum AppError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
+    Download(#[from] DownloadError),
+    #[error(transparent)]
     Playback(#[from] PlaybackError),
     #[error("no server is connected")]
     NotConnected,
     #[error("no playback session is available yet")]
     NoPlaybackEngine,
+    #[error("downloads are not available in this build")]
+    DownloadsUnavailable,
     #[error("invalid input for {field}: {message}")]
     InvalidInput {
         field: &'static str,
@@ -39,11 +44,13 @@ impl AppError {
             Self::Api(err) => err.user_message(),
             Self::Auth(err) => err.user_message(),
             Self::Storage(err) => err.user_message(),
+            Self::Download(err) => err.user_message(),
             Self::Playback(err) => err.user_message(),
             Self::NotConnected => "Connect to a server first.".to_owned(),
             Self::NoPlaybackEngine => {
                 "The media engine is not available on this device.".to_owned()
             }
+            Self::DownloadsUnavailable => "Downloads are not available in this build.".to_owned(),
             Self::InvalidInput { field, .. } => format!("Please check the {field}."),
         }
     }
@@ -53,7 +60,7 @@ impl AppError {
         match self {
             Self::Api(err) => err.is_retryable(),
             Self::Auth(err) => err.is_auth_failure(),
-            Self::Storage(_) => true,
+            Self::Storage(_) | Self::Download(_) => true,
             _ => false,
         }
     }

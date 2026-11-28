@@ -11,5 +11,6 @@ pub mod downloads;
 pub mod home;
 pub mod library;
 pub mod offline;
+pub mod playback;
 pub mod search;
 pub mod settings;

@@ -31,6 +31,8 @@ pub enum Screen {
     Settings,
     /// Item details (movie or series). The selected item is held by the app, not the route.
     Details,
+    /// Playback surface and transport controls.
+    Player,
 }
 
 impl Screen {
@@ -56,6 +58,7 @@ impl Screen {
             Self::Offline => "Offline",
             Self::Settings => "Settings",
             Self::Details => "Details",
+            Self::Player => "Now Playing",
         }
     }
 
@@ -71,6 +74,7 @@ impl Screen {
             Self::Offline => "offline",
             Self::Settings => "settings",
             Self::Details => "details",
+            Self::Player => "player",
         }
     }
 
@@ -86,6 +90,7 @@ impl Screen {
             Self::Offline,
             Self::Settings,
             Self::Details,
+            Self::Player,
         ]
         .into_iter()
         .find(|screen| screen.slug() == slug)
@@ -98,7 +103,8 @@ impl Screen {
 
     /// Whether the navigation bar is shown on this screen.
     pub fn shows_nav_bar(self) -> bool {
-        !matches!(self, Self::Connect)
+        // Connect is a modal first-run screen and the player owns the whole window.
+        !matches!(self, Self::Connect | Self::Player)
     }
 
     /// Screen a successful connection lands on.

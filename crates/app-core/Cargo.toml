@@ -21,6 +21,7 @@ tokio = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
