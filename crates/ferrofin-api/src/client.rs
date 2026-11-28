@@ -254,10 +254,43 @@ impl fmt::Debug for HttpRequestTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
         f.debug_struct("HttpRequestTarget")
-            .field("url", &self.url.as_str())
+            .field("url", &redacted_url(&self.url))
             .field("headers", &names)
             .finish()
     }
+}
+
+/// Query parameters that carry a credential. A server-built `TranscodingUrl` embeds the token
+/// as `ApiKey` (Ferrofin's `UPGRADING.md` documents that), so the URL of a stream target can be
+/// secret-bearing even though this client never puts a token in a URL itself. Anything that
+/// renders a target for a log has to redact these.
+const CREDENTIAL_QUERY_PARAMS: [&str; 4] = ["apikey", "api_key", "token", "access_token"];
+
+/// The URL with credential query values replaced, for logging.
+fn redacted_url(url: &Url) -> String {
+    let sensitive = url.query_pairs().any(|(key, _)| {
+        CREDENTIAL_QUERY_PARAMS
+            .iter()
+            .any(|param| key.eq_ignore_ascii_case(param))
+    });
+    if !sensitive {
+        return url.as_str().to_owned();
+    }
+    let mut redacted = url.clone();
+    redacted
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(url.query_pairs().map(|(key, value)| {
+            if CREDENTIAL_QUERY_PARAMS
+                .iter()
+                .any(|param| key.eq_ignore_ascii_case(param))
+            {
+                (key, std::borrow::Cow::Borrowed("redacted"))
+            } else {
+                (key, value)
+            }
+        }));
+    redacted.as_str().to_owned()
 }
 
 /// Builds a [`FerrofinClient`].
@@ -917,6 +950,40 @@ mod tests {
         assert!(rendered.contains("Items/1/Download"));
         assert!(rendered.contains("authorization"));
         assert!(!rendered.contains("secret"));
+    }
+
+    #[test]
+    fn server_built_stream_urls_are_redacted_in_debug() {
+        // A server-chosen transcoding URL embeds the token as `ApiKey`; the target must not
+        // print it.
+        let client = FerrofinClientBuilder::new("https://media.example.com")
+            .token(ApiToken::new("top-secret"))
+            .build()
+            .expect("client");
+        let mut source = MediaSource::new("src-1");
+        source.transcoding_url =
+            Some("/videos/mv-1/master.m3u8?MediaSourceId=src-1&ApiKey=top-secret".into());
+        let target = client
+            .stream_target(&ItemId::new("mv-1"), &source, PlaybackMode::Transcode, None)
+            .expect("target");
+        // The URL itself is what the engine must fetch…
+        assert!(target.url.as_str().contains("ApiKey=top-secret"));
+        // …but it never reaches a log line.
+        let rendered = format!("{target:?}");
+        assert!(!rendered.contains("top-secret"));
+        assert!(rendered.contains("ApiKey=redacted"));
+        assert!(rendered.contains("MediaSourceId=src-1"));
+    }
+
+    #[test]
+    fn urls_without_credentials_are_printed_verbatim() {
+        let url =
+            Url::parse("https://media.example.com/Items/1/Download?mediaSourceId=src").unwrap();
+        assert_eq!(redacted_url(&url), url.as_str());
+        let lower = Url::parse("https://media.example.com/x?api_key=abc&mediaSourceId=s").unwrap();
+        let redacted = redacted_url(&lower);
+        assert!(redacted.contains("api_key=redacted"));
+        assert!(redacted.contains("mediaSourceId=s"));
     }
 
     #[test]

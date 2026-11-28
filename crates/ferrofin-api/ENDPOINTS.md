@@ -24,7 +24,9 @@ that site publishes, with recorded provenance, so they were used instead.
   `api_key`/`ApiKey` query parameter. Source: S4 (refused unless the server opts into legacy
   auth).
 * The token is never placed in a URL, so no request path or query this client builds is
-  secret-bearing. `HttpRequestTarget`'s `Debug` prints header *names* only.
+  secret-bearing. `HttpRequestTarget`'s `Debug` prints header *names* only, and redacts
+  credential query parameters (`ApiKey`/`api_key`/`Token`/`AccessToken`) because a
+  server-built `TranscodingUrl` embeds the token as `ApiKey` (S4).
 * `Accept: application/json` and `Content-Type: application/json` on JSON calls. Source: S1
   (`application/json` request bodies).
 
