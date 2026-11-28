@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Exposes `rustflix_ferrofin_api::testing` (the loopback mock HTTP server) so other crates'
+# tests can reuse it instead of copying a fixture. Never enabled for the application build.
+testing = []
+
 [dependencies]
 rustflix-domain = { workspace = true }
 serde = { workspace = true }
@@ -14,7 +19,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
-tokio = { workspace = true }
+# `net`/`io-util` are needed by the mock HTTP server under `cfg(test)` / the `testing` feature;
+# reqwest already pulls them in, so this adds no build cost.
+tokio = { workspace = true, features = ["net", "io-util"] }
 tracing = { workspace = true }
 futures-util = { workspace = true }
 bytes = { workspace = true }
