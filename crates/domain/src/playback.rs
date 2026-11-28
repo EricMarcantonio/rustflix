@@ -43,6 +43,9 @@ pub enum PlaybackSource {
         item_id: ItemId,
         media_source_id: String,
         url: Url,
+        /// Headers the engine must send (e.g. the `Authorization` header). The token never
+        /// appears in the URL itself, and this list is never logged.
+        headers: Vec<(String, String)>,
     },
     Offline {
         item_id: ItemId,

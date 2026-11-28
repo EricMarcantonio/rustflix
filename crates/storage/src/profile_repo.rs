@@ -105,13 +105,13 @@ fn read_profile(row: &rusqlite::Row<'_>) -> Result<ServerProfile, rusqlite::Erro
     Ok(ServerProfile {
         // Profile ids are always written by `upsert` from a UUID; a corrupt value surfaces as a
         // decoding error rather than a panic.
-        id: ServerId(
-            uuid::Uuid::parse_str(&id)
-                .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err)))?,
-        ),
+        id: ServerId(uuid::Uuid::parse_str(&id).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+        })?),
         name: row.get(1)?,
-        base_url: Url::parse(&base_url)
-            .map_err(|err| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err)))?,
+        base_url: Url::parse(&base_url).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
+        })?,
         user_id: user_id.map(UserId::new),
         user_name: row.get(4)?,
         insecure_http_ack: insecure != 0,
@@ -156,7 +156,10 @@ mod tests {
         assert_eq!(repo.get(saved.id).unwrap().unwrap().name, "Living room");
 
         repo.touch(saved.id, 100).unwrap();
-        assert_eq!(repo.get(saved.id).unwrap().unwrap().last_connected_unix, Some(100));
+        assert_eq!(
+            repo.get(saved.id).unwrap().unwrap().last_connected_unix,
+            Some(100)
+        );
         assert!(repo.touch(ServerId::new(), 1).is_err());
     }
 

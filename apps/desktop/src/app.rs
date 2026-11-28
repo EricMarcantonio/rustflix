@@ -14,11 +14,12 @@ use rustflix_domain::{ItemId, MediaItem};
 
 use crate::components::empty_state::empty_state;
 use crate::components::toast::toast_host;
-use crate::data::{DownloadAction, Loadable, ToastKind, ToastMessage};
-use crate::fixtures::{details_for, session_snapshot};
+use crate::data::{DetailsData, DownloadAction, Loadable, ToastKind, ToastMessage};
+use crate::fixtures::SessionSnapshot;
 use crate::focus::{FocusOutcome, FocusStore};
 use crate::nav::{nav_bar, NavState, Screen};
 use crate::routing::{activation_for, item_at, item_by_id, Activation};
+use crate::service::{Request as ServiceRequest, Service, Update};
 use crate::theme;
 
 /// Window title of the desktop shell.
@@ -81,17 +82,105 @@ fn open_details(
     focus.write().enter_child_screen(Screen::Details);
 }
 
+/// Applies one service update to the UI signals.
+///
+/// Kept as a free function so every branch is reachable from a unit test without a renderer.
+#[allow(clippy::too_many_arguments)]
+fn apply_update(
+    update: Update,
+    mut snapshot: Signal<SessionSnapshot>,
+    selected: Signal<Option<MediaItem>>,
+    mut connect_status: Signal<Loadable<()>>,
+    mut details: Signal<Option<DetailsData>>,
+    toasts: Signal<Vec<ToastMessage>>,
+    next_toast_id: Signal<u64>,
+    nav: Signal<NavState>,
+    focus: Signal<FocusStore>,
+) {
+    match update {
+        Update::Connected { server, user } => {
+            {
+                let mut current = snapshot.write();
+                current.server_label = server;
+                current.user_label = user;
+            }
+            connect_status.set(Loadable::Ready(()));
+            navigate_to(nav, focus, Screen::Home);
+        }
+        Update::ConnectFailed(message) => {
+            connect_status.set(Loadable::failed(message.clone()));
+            push_toast(toasts, next_toast_id, ToastKind::Error, message);
+        }
+        Update::Home(data) => {
+            snapshot.write().home = *data;
+        }
+        Update::HomeFailed(message) => {
+            snapshot.write().home = crate::data::HomeData {
+                hero: Loadable::failed(message.clone()),
+                rows: Vec::new(),
+            };
+            push_toast(toasts, next_toast_id, ToastKind::Error, message);
+        }
+        Update::Library { kind, data } => match kind {
+            rustflix_domain::MediaKind::Movie => snapshot.write().movies = data,
+            rustflix_domain::MediaKind::Series => snapshot.write().series = data,
+            _ => {}
+        },
+        Update::Search { data, .. } => {
+            snapshot.write().search = data;
+        }
+        Update::Details(found) => {
+            let item = found.item.clone();
+            details.set(Some(*found));
+            open_details(nav, focus, selected, item);
+        }
+        Update::Playback(message) => {
+            push_toast(toasts, next_toast_id, ToastKind::Info, message);
+        }
+        Update::Error(message) => {
+            push_toast(toasts, next_toast_id, ToastKind::Error, message);
+        }
+    }
+}
+
 /// Shell root component.
 #[component]
 pub fn App() -> Element {
     let layout = LayoutMode::Desktop;
     let nav = use_signal(|| NavState::new(Screen::Connect));
     let mut focus = use_signal(|| FocusStore::new(Screen::Connect, layout));
-    let snapshot = use_signal(session_snapshot);
+    let snapshot = use_signal(SessionSnapshot::disconnected);
     let selected = use_signal(|| Option::<MediaItem>::None);
     let mut toasts = use_signal(Vec::<ToastMessage>::new);
     let next_toast_id = use_signal(|| 1_u64);
-    let connect_status = use_signal(|| Loadable::<()>::Ready(()));
+    let mut connect_status = use_signal(|| Loadable::<()>::Ready(()));
+    let details = use_signal(|| Option::<DetailsData>::None);
+    let service = use_signal(Service::start);
+
+    // Drain service updates without blocking the render thread. 100 ms is imperceptible next to
+    // the network latency the updates report on.
+    let update_service = service();
+    use_future(move || {
+        let service = update_service.clone();
+        async move {
+            loop {
+                for update in service.drain() {
+                    apply_update(
+                        update,
+                        snapshot,
+                        selected,
+                        connect_status,
+                        details,
+                        toasts,
+                        next_toast_id,
+                        nav,
+                        focus,
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    });
 
     let snapshot_view = snapshot();
     let screen = nav.read().current();
@@ -114,6 +203,8 @@ pub fn App() -> Element {
     );
     let status_text_style = theme::text(theme::FS_CAPTION, theme::FW_REGULAR, theme::TEXT_TERTIARY);
 
+    let service_handle = service();
+    let service_for_keys = service_handle.clone();
     let body = match screen {
         Screen::Connect => rsx! {
             crate::screens::connect::connect {
@@ -121,13 +212,12 @@ pub fn App() -> Element {
                 status: connect_status(),
                 focus_id: current_focus.clone(),
                 layout: layout_mode,
-                on_submit: move |_request| {
-                    push_toast(
-                        toasts,
-                        next_toast_id,
-                        ToastKind::Info,
-                        "Connect is presentational until app-core lands.",
-                    );
+                on_submit: {
+                    let service = service_handle.clone();
+                    move |request| {
+                        connect_status.set(Loadable::Loading);
+                        service.send(ServiceRequest::Connect(request));
+                    }
                 },
             }
         },
@@ -160,12 +250,10 @@ pub fn App() -> Element {
                         "That item is no longer available.",
                     ),
                 },
-                on_retry: move |_| push_toast(
-                    toasts,
-                    next_toast_id,
-                    ToastKind::Info,
-                    "Reloading a shelf is not wired yet.",
-                ),
+                on_retry: {
+                    let service = service_handle.clone();
+                    move |_| service.send(ServiceRequest::LoadHome)
+                },
             }
         },
         Screen::Movies => rsx! {
@@ -175,20 +263,15 @@ pub fn App() -> Element {
                 data: snapshot_view.movies.clone(),
                 focus_id: current_focus.clone(),
                 layout: layout_mode,
-                on_chip: move |_chip| push_toast(
-                    toasts,
-                    next_toast_id,
-                    ToastKind::Info,
-                    "Library filters are not wired yet.",
-                ),
-                on_select: move |item: ItemId| match item_by_id(&snapshot(), &item) {
-                    Some(found) => open_details(nav, focus, selected, found),
-                    None => push_toast(
-                        toasts,
-                        next_toast_id,
-                        ToastKind::Error,
-                        "That item is no longer available.",
-                    ),
+                on_chip: {
+                    let service = service_handle.clone();
+                    move |_chip| service.send(ServiceRequest::LoadLibrary {
+                        kind: rustflix_domain::MediaKind::Movie,
+                    })
+                },
+                on_select: {
+                    let service = service_handle.clone();
+                    move |item: ItemId| service.send(ServiceRequest::OpenItem(item))
                 },
             }
         },
@@ -199,20 +282,15 @@ pub fn App() -> Element {
                 data: snapshot_view.series.clone(),
                 focus_id: current_focus.clone(),
                 layout: layout_mode,
-                on_chip: move |_chip| push_toast(
-                    toasts,
-                    next_toast_id,
-                    ToastKind::Info,
-                    "Library filters are not wired yet.",
-                ),
-                on_select: move |item: ItemId| match item_by_id(&snapshot(), &item) {
-                    Some(found) => open_details(nav, focus, selected, found),
-                    None => push_toast(
-                        toasts,
-                        next_toast_id,
-                        ToastKind::Error,
-                        "That item is no longer available.",
-                    ),
+                on_chip: {
+                    let service = service_handle.clone();
+                    move |_chip| service.send(ServiceRequest::LoadLibrary {
+                        kind: rustflix_domain::MediaKind::Series,
+                    })
+                },
+                on_select: {
+                    let service = service_handle.clone();
+                    move |item: ItemId| service.send(ServiceRequest::OpenItem(item))
                 },
             }
         },
@@ -221,15 +299,17 @@ pub fn App() -> Element {
                 data: snapshot_view.search.clone(),
                 focus_id: current_focus.clone(),
                 layout: layout_mode,
-                on_query: move |_query| {},
-                on_select: move |item: ItemId| match item_by_id(&snapshot(), &item) {
-                    Some(found) => open_details(nav, focus, selected, found),
-                    None => push_toast(
-                        toasts,
-                        next_toast_id,
-                        ToastKind::Error,
-                        "That item is no longer available.",
-                    ),
+                on_query: {
+                    let service = service_handle.clone();
+                    move |query: String| {
+                        if !query.trim().is_empty() {
+                            service.send(ServiceRequest::Search(query));
+                        }
+                    }
+                },
+                on_select: {
+                    let service = service_handle.clone();
+                    move |item: ItemId| service.send(ServiceRequest::OpenItem(item))
                 },
             }
         },
@@ -277,30 +357,37 @@ pub fn App() -> Element {
             .or_else(|| item_at(&snapshot_view, "movies", 0))
         {
             Some(item) => {
-                let data = details_for(item);
+                let data = details
+                    .read()
+                    .as_ref()
+                    .filter(|found| found.item.id == item.id)
+                    .cloned()
+                    .unwrap_or(DetailsData {
+                        resume_ticks: Some(item.user_data.playback_position_ticks)
+                            .filter(|ticks| *ticks > 0),
+                        item,
+                        seasons: Vec::new(),
+                        downloaded: false,
+                    });
                 rsx! {
                     crate::screens::details::details {
                         data,
                         focus_id: current_focus.clone(),
                         layout: layout_mode,
-                        on_play: move |item: ItemId| push_toast(
+                        on_play: {
+                            let service = service_handle.clone();
+                            move |item: ItemId| service.send(ServiceRequest::Play(item))
+                        },
+                        on_download: move |_item: ItemId| push_toast(
                             toasts,
                             next_toast_id,
                             ToastKind::Info,
-                            format!("Playback is not wired yet ({})", item.as_str()),
+                            "Downloads are not available in this build yet.",
                         ),
-                        on_download: move |item: ItemId| push_toast(
-                            toasts,
-                            next_toast_id,
-                            ToastKind::Info,
-                            format!("Download manager is not wired yet ({})", item.as_str()),
-                        ),
-                        on_episode: move |item: ItemId| push_toast(
-                            toasts,
-                            next_toast_id,
-                            ToastKind::Info,
-                            format!("Episode playback is not wired yet ({})", item.as_str()),
-                        ),
+                        on_episode: {
+                            let service = service_handle.clone();
+                            move |item: ItemId| service.send(ServiceRequest::Play(item))
+                        },
                         on_back: move |_| go_back(nav, focus, selected),
                     }
                 }
@@ -345,12 +432,11 @@ pub fn App() -> Element {
                                 ),
                             }
                         }
-                        Activation::Play => push_toast(
-                            toasts,
-                            next_toast_id,
-                            ToastKind::Info,
-                            "Playback is not wired yet.",
-                        ),
+                        Activation::Play => {
+                            if let Some(item) = selected.read().as_ref().map(|item| item.id.clone()) {
+                                service_for_keys.send(ServiceRequest::Play(item));
+                            }
+                        }
                         Activation::Download => push_toast(
                             toasts,
                             next_toast_id,

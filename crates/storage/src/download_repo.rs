@@ -3,13 +3,10 @@
 //! Job rows keep their full domain payload as JSON so the domain's job shape can evolve without a
 //! migration, while the columns used for querying (`state`, ids) stay first-class.
 
-use rustflix_domain::{
-    DownloadJob, DownloadState, ItemId, JobId, OfflineMediaItem, ServerId,
-};
+use rustflix_domain::{DownloadJob, DownloadState, ItemId, JobId, OfflineMediaItem, ServerId};
 
 use crate::db::Database;
 use crate::error::StorageError;
-use crate::profile_repo::now_unix;
 
 #[derive(Clone, Debug)]
 pub struct DownloadRepo {
@@ -53,7 +50,8 @@ impl DownloadRepo {
     pub fn get_job(&self, id: JobId) -> Result<Option<DownloadJob>, StorageError> {
         let row: Option<(String, String)> = {
             let conn = self.db.connection()?;
-            let mut stmt = conn.prepare("SELECT state, payload FROM download_jobs WHERE id = ?1")?;
+            let mut stmt =
+                conn.prepare("SELECT state, payload FROM download_jobs WHERE id = ?1")?;
             let mut rows = stmt.query([id.to_string()])?;
             match rows.next()? {
                 Some(row) => Some((row.get(0)?, row.get(1)?)),
@@ -76,9 +74,7 @@ impl DownloadRepo {
     }
 
     pub fn load_all_jobs(&self) -> Result<Vec<DownloadJob>, StorageError> {
-        self.query_jobs(
-            "SELECT id, state, payload FROM download_jobs ORDER BY created_at_unix ASC",
-        )
+        self.query_jobs("SELECT id, state, payload FROM download_jobs ORDER BY created_at_unix ASC")
     }
 
     pub fn delete_job(&self, id: JobId) -> Result<bool, StorageError> {
@@ -158,9 +154,11 @@ impl DownloadRepo {
     ) -> Result<Option<OfflineMediaItem>, StorageError> {
         let payload: Option<String> = {
             let conn = self.db.connection()?;
-            let mut stmt = conn
-                .prepare("SELECT payload FROM offline_media WHERE server_id = ?1 AND item_id = ?2")?;
-            let mut rows = stmt.query(rusqlite::params![server_id.to_string(), item_id.as_str()])?;
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM offline_media WHERE server_id = ?1 AND item_id = ?2",
+            )?;
+            let mut rows =
+                stmt.query(rusqlite::params![server_id.to_string(), item_id.as_str()])?;
             match rows.next()? {
                 Some(row) => Some(row.get(0)?),
                 None => None,
@@ -168,12 +166,14 @@ impl DownloadRepo {
         };
         match payload {
             None => Ok(None),
-            Some(payload) => serde_json::from_str(&payload).map(Some).map_err(|err| {
-                StorageError::Corrupt {
-                    entity: "offline media",
-                    message: err.to_string(),
-                }
-            }),
+            Some(payload) => {
+                serde_json::from_str(&payload)
+                    .map(Some)
+                    .map_err(|err| StorageError::Corrupt {
+                        entity: "offline media",
+                        message: err.to_string(),
+                    })
+            }
         }
     }
 
@@ -228,11 +228,10 @@ impl DownloadRepo {
         };
         rows.into_iter()
             .map(|(id, state, payload)| {
-                let id = uuid::Uuid::parse_str(&id)
-                    .map_err(|err| StorageError::Corrupt {
-                        entity: "download job",
-                        message: err.to_string(),
-                    })?;
+                let id = uuid::Uuid::parse_str(&id).map_err(|err| StorageError::Corrupt {
+                    entity: "download job",
+                    message: err.to_string(),
+                })?;
                 decode_job(JobId(id), &state, &payload)
             })
             .collect()
@@ -247,12 +246,19 @@ fn decode_job(id: JobId, state: &str, payload: &str) -> Result<DownloadJob, Stor
     if job.id != id {
         return Err(StorageError::Corrupt {
             entity: "download job",
-            message: format!("row id {} does not match payload id {}", id.as_uuid(), job.id.as_uuid()),
+            message: format!(
+                "row id {} does not match payload id {}",
+                id.as_uuid(),
+                job.id.as_uuid()
+            ),
         });
     }
     match DownloadState::parse(state) {
         Some(parsed) if parsed == job.state => Ok(job),
-        Some(parsed) => Ok(DownloadJob { state: parsed, ..job }),
+        Some(parsed) => Ok(DownloadJob {
+            state: parsed,
+            ..job
+        }),
         None => Err(StorageError::Corrupt {
             entity: "download job",
             message: format!("unknown state `{state}` for {}", id.as_uuid()),
@@ -302,7 +308,10 @@ mod tests {
         let mut paused = queued.clone();
         paused.state = DownloadState::Paused;
         repo.upsert_job(&paused).unwrap();
-        assert_eq!(repo.get_job(queued.id).unwrap().unwrap().state, DownloadState::Paused);
+        assert_eq!(
+            repo.get_job(queued.id).unwrap().unwrap().state,
+            DownloadState::Paused
+        );
         assert!(repo.delete_job(queued.id).unwrap());
         assert!(!repo.delete_job(queued.id).unwrap());
     }
@@ -362,15 +371,12 @@ mod tests {
                 .resume_position_ticks,
             500
         );
-        assert!(!repo.set_offline_resume(server, &ItemId::new("nope"), 1).unwrap());
+        assert!(!repo
+            .set_offline_resume(server, &ItemId::new("nope"), 1)
+            .unwrap());
         assert!(repo.delete_offline(server, &item.item_id).unwrap());
         item.size_bytes = 2048;
         repo.upsert_offline(&item).unwrap();
         assert_eq!(repo.total_offline_bytes(server).unwrap(), 2048);
-    }
-
-    #[test]
-    fn now_unix_is_sane() {
-        assert!(now_unix() > 1_700_000_000);
     }
 }

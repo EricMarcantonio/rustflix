@@ -15,10 +15,7 @@ pub enum StorageError {
     #[error("schema migration {version} failed: {message}")]
     Migration { version: u32, message: String },
     #[error("{entity} not found: {id}")]
-    NotFound {
-        entity: &'static str,
-        id: String,
-    },
+    NotFound { entity: &'static str, id: String },
     #[error("stored data is corrupt for {entity}: {message}")]
     Corrupt {
         entity: &'static str,
@@ -59,7 +56,10 @@ mod tests {
 
     #[test]
     fn user_messages_do_not_leak_paths() {
-        let err = StorageError::io("/Users/secret/place/db.sqlite", std::io::Error::other("boom"));
+        let err = StorageError::io(
+            "/Users/secret/place/db.sqlite",
+            std::io::Error::other("boom"),
+        );
         assert!(!err.user_message().contains("secret"));
         assert!(err.to_string().contains("db.sqlite"));
     }

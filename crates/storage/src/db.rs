@@ -1,6 +1,6 @@
 //! Database handle: one connection, migrated on open, WAL mode for concurrent readers.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
