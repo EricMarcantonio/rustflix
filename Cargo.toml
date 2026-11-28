@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/ferrofin-api",
+    "crates/auth",
+    "crates/storage",
+    "crates/downloads",
+    "crates/playback-core",
+    "crates/app-core",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["RustFlix contributors"]
+repository = "https://github.com/EricMarcantonio/rustflix"
+
+[workspace.dependencies]
+# Internal crates
+rustflix-domain = { path = "crates/domain" }
+rustflix-ferrofin-api = { path = "crates/ferrofin-api" }
+rustflix-auth = { path = "crates/auth" }
+rustflix-storage = { path = "crates/storage" }
+rustflix-downloads = { path = "crates/downloads" }
+rustflix-playback-core = { path = "crates/playback-core" }
+rustflix-app-core = { path = "crates/app-core" }
+
+# Serialization / core types
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+url = { version = "2.5.9", features = ["serde"] }
+bytes = "1.12.2"
+futures-util = "0.3.34"
+sha2 = "0.11.2"
+percent-encoding = "2.3"
+tracing = "0.1.44"
+
+# Async runtime
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+
+# HTTP
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
+
+# Storage
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+# Dev
+tempfile = "3"
+
+[profile.dev]
+# Keep incremental builds and avoid debuginfo bloat on a 16 GB machine.
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 0
+debug = false

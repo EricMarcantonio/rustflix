@@ -1,0 +1,45 @@
+# Build output
+/target
+**/target
+dist/
+*.rlib
+*.rmeta
+
+# Local machine config / secrets
+.env
+.env.*
+!.env.example
+*.local.toml
+secrets/
+.DS_Store
+
+# Local media / downloads / test fixtures (never commit user media)
+/media
+/downloads
+/test-media
+*.part
+*.mkv
+*.mp4
+*.m4v
+*.avi
+*.webm
+*.srt
+*.vtt
+*.ass
+*.ttf.partial
+
+# Agent worktrees (independent checkouts, not part of main checkout)
+/.agent-worktrees/
+
+# Caches
+.artifacts/
+.dioxus/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Editor
+.idea/
+.vscode/
+*.swp
