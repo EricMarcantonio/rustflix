@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::data::{
     ConnectRequest, DetailsData, DownloadAction, DownloadsData, FilterChip, HomeData, LibraryData,
-    Loadable, OfflineData, RowState, SearchData,
+    Loadable, OfflineData, RowState, SearchData, SeasonGroup,
 };
 
 /// Work the UI asks the service layer to perform.
@@ -216,13 +216,33 @@ async fn dispatch(core: &AppCore, request: Request, updates: &std::sync::mpsc::S
         }
         Request::OpenItem(item_id) => match core.item(&item_id).await {
             Ok(item) => {
+                let seasons = match item.kind {
+                    MediaKind::Series => match core.series_children(&item.id).await {
+                        Ok(seasons) => season_groups(&seasons),
+                        Err(err) => {
+                            // The series itself still renders; the season list reports why not.
+                            let _ = updates.send(Update::Error(err.user_message()));
+                            Vec::new()
+                        }
+                    },
+                    MediaKind::Season => match core.season_episodes(&item.id).await {
+                        Ok(episodes) => vec![SeasonGroup {
+                            season: item.index_number.unwrap_or(1),
+                            name: Some(item.name.clone()),
+                            episodes,
+                        }],
+                        Err(err) => {
+                            let _ = updates.send(Update::Error(err.user_message()));
+                            Vec::new()
+                        }
+                    },
+                    _ => Vec::new(),
+                };
                 let _ = updates.send(Update::Details(Box::new(DetailsData {
                     resume_ticks: Some(item.user_data.playback_position_ticks)
                         .filter(|ticks| *ticks > 0),
                     item,
-                    // Season/episode expansion lands with the series browser milestone; the
-                    // details screen renders an empty season list until then.
-                    seasons: Vec::new(),
+                    seasons,
                     downloaded: false,
                 })));
             }
@@ -345,6 +365,20 @@ async fn dispatch(core: &AppCore, request: Request, updates: &std::sync::mpsc::S
             }
         },
     }
+}
+
+/// Series tree → the details screen's season groups.
+pub fn season_groups(
+    seasons: &[(rustflix_domain::MediaItem, Vec<rustflix_domain::MediaItem>)],
+) -> Vec<SeasonGroup> {
+    seasons
+        .iter()
+        .map(|(season, episodes)| SeasonGroup {
+            season: season.index_number.unwrap_or(0),
+            name: Some(season.name.clone()),
+            episodes: episodes.clone(),
+        })
+        .collect()
 }
 
 fn send_downloads(core: &AppCore, updates: &std::sync::mpsc::Sender<Update>) {
@@ -498,6 +532,23 @@ mod tests {
 
     fn item(id: &str) -> MediaItem {
         MediaItem::new(id, id.to_uppercase(), MediaKind::Movie)
+    }
+
+    #[test]
+    fn season_groups_preserve_order_and_names() {
+        let season = MediaItem {
+            index_number: Some(2),
+            ..MediaItem::new("s2", "Season 2", MediaKind::Season)
+        };
+        let episode = MediaItem::new("e1", "Pilot", MediaKind::Episode);
+        let groups = season_groups(&[(season, vec![episode.clone()])]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].season, 2);
+        assert_eq!(groups[0].name.as_deref(), Some("Season 2"));
+        assert_eq!(groups[0].episodes, vec![episode]);
+
+        let unnamed = MediaItem::new("s3", "Specials", MediaKind::Season);
+        assert_eq!(season_groups(&[(unnamed, vec![])]).len(), 1);
     }
 
     #[test]

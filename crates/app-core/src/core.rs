@@ -23,6 +23,10 @@ use crate::playback::{select_source_plan, PreparedPlayback};
 
 /// Default page size for grids.
 pub const PAGE_SIZE: u32 = 60;
+/// Upper bound on seasons fetched for one series (keeps focus graphs and requests bounded).
+pub const MAX_SEASONS: usize = 20;
+/// Upper bound on episodes fetched per season.
+pub const MAX_EPISODES: usize = 200;
 /// Artwork width requested for poster cards.
 pub const POSTER_WIDTH: u32 = 400;
 
@@ -457,6 +461,55 @@ impl AppCore {
         let user_id = self.user_id()?;
         client.set_played(&user_id, item_id, played).await?;
         Ok(())
+    }
+
+    /// Seasons of a series, each with its episodes in server order.
+    ///
+    /// Bounded by [`MAX_SEASONS`] and [`MAX_EPISODES`] so one pathological series cannot issue an
+    /// unbounded number of requests or blow up the focus graph.
+    pub async fn series_children(
+        &self,
+        series_id: &ItemId,
+    ) -> Result<Vec<(MediaItem, Vec<MediaItem>)>, AppError> {
+        let client = self.client()?;
+        let user_id = self.user_id()?;
+        let seasons_page = client
+            .items(
+                &user_id,
+                &ItemsQuery::in_parent(series_id.clone())
+                    .of_types([MediaKind::Season.as_str()])
+                    .with_sort("IndexNumber", SortOrder::Ascending),
+            )
+            .await?;
+        let mut out = Vec::new();
+        for season in seasons_page.items.into_iter().take(MAX_SEASONS) {
+            let episodes_page = client
+                .items(
+                    &user_id,
+                    &ItemsQuery::in_parent(season.id.clone())
+                        .of_types([MediaKind::Episode.as_str()])
+                        .with_sort("IndexNumber", SortOrder::Ascending),
+                )
+                .await?;
+            let episodes: Vec<MediaItem> =
+                episodes_page.items.into_iter().take(MAX_EPISODES).collect();
+            self.cache_items(&episodes).await;
+            out.push((season, episodes));
+        }
+        Ok(out)
+    }
+
+    /// Episodes of a single season (used when a season is opened directly).
+    pub async fn season_episodes(&self, season_id: &ItemId) -> Result<Vec<MediaItem>, AppError> {
+        let page = self
+            .library_items(
+                &rustflix_domain::LibraryId::new(season_id.as_str()),
+                Some(MediaKind::Episode),
+                Some(("IndexNumber", SortOrder::Ascending)),
+                0,
+            )
+            .await?;
+        Ok(page.items.into_iter().take(MAX_EPISODES).collect())
     }
 
     /// Artwork URL; `tag` makes the URL immutable so an image cache can key on it.

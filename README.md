@@ -19,8 +19,9 @@ movies / recent episodes) with per-row errors, libraries, search, details, the d
 offline catalogue, and the playback controller/state machine behind a player screen.
 
 Not working yet: no playback engine is attached (ADR-0003 is still `proposed` and blocked on the
-libmpv licensing decision), so the player reports that honestly; series/season browsing returns an
-empty season list; keyboard events are not delivered by `dioxus-native` 0.7.10 (mouse/touch works). Do not treat a
+libmpv licensing decision), so the player reports that honestly; keyboard events are not delivered
+by `dioxus-native` 0.7.10, so navigation is mouse/touch driven; season/episode lists are fetched
+from the server but only covered by a live-server test, which has not been run yet. Do not treat a
 milestone as done unless the status file records the commands that verified it.
 
 ## Workspace
