@@ -22,13 +22,6 @@ pub struct PlaySessionReport {
     pub is_paused: bool,
 }
 
-impl PlaySessionReport {
-    /// A report is only meaningful for remote media.
-    pub fn is_remote(&self) -> bool {
-        true
-    }
-}
-
 /// Reports playback to the media server. Implementations must never log tokens.
 pub trait SessionReporter: Send + Sync {
     fn report_start<'a>(&'a self, report: PlaySessionReport) -> ReporterFuture<'a>;
@@ -36,7 +29,10 @@ pub trait SessionReporter: Send + Sync {
     fn report_stopped<'a>(&'a self, report: PlaySessionReport) -> ReporterFuture<'a>;
 }
 
-/// Reporter used for offline playback and for tests of the state machine.
+/// Reporter that swallows every call: offline playback and tests of the state machine.
+///
+/// The controller does not report at all for offline items, so this reporter is only a
+/// convenience for callers that want a controller without a server behind it.
 #[derive(Debug, Default)]
 pub struct NoopReporter;
 

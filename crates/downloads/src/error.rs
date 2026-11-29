@@ -76,7 +76,7 @@ pub enum DownloadError {
         to: DownloadState,
     },
 
-    /// Persistence (a [`crate::store::DownloadStore`] implementation) failed.
+    /// Persistence (a [`crate::manager::DownloadStore`] implementation) failed.
     #[error("download store failure: {message}")]
     Store { message: String },
 
