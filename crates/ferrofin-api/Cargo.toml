@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+# Internal crate: never published to crates.io, so workspace path dependencies are correct.
+publish = false
 repository.workspace = true
 
 [features]
