@@ -109,11 +109,18 @@ gh run view 46207991281
 
 Two conclusions, both acted on:
 
-1. The Linux failure is a **real defect**, not a flaky test: on the error path `Transfer::run` propagated
-   the body error before flushing the writer, so the retained `.part` could be truncated/empty —
-   which breaks the documented resume contract. Fix tracked in PR #2 (flush before propagating,
-   regression test for the retained bytes). The same test passes on macOS because that filesystem
-   happens to drain the pending write; this is why the audit must not treat "green locally" as proof.
+1. The failure is a **real defect**, not a flaky test, and not Linux-specific: `tokio::fs::File`
+   copies each write into an internal buffer and returns `Ready` as soon as the blocking write is
+   *spawned*, so `write_all(..).await` returning does not mean the bytes reached the OS. The error
+   path in `Transfer::run` propagated the body error before `flush()`, so the retained `.part`
+   could be short or empty — breaking the resume anchor in ADR-0004. The 11-byte CI fixture made it
+   visible on Linux; reproducing with a 4 MiB body/64 KiB chunks on macOS lost 112 KiB on the
+   first run (and the new 128 KiB regression test was red 5/10 before the fix). Fixed in PR #2:
+   `finalise()` (flush + `sync_all`) runs exactly once on success, failure **and** cancellation
+   before any outcome is reported; a failed finalise is its own error, never a success and never
+   swallowed. Two further tests pin the retained bytes for `SizeMismatch` and `TooLarge`.
+   The same checkpoint also hardened a genuinely flaky `disk_check` test (free space measured
+   twice, ~25% red once the new tests added load) — disclosed as a separate commit in PR #2.
 2. The macOS CI job is **cancelled before a runner is assigned** on this private repository, so it
    can never pass. It has been removed from `ci.yml` with the rationale and a ready-to-restore
    snippet; the native UI shell is verified on the macOS development host (checkpoint C3/C4).
