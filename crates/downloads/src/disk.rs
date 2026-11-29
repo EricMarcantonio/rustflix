@@ -96,18 +96,24 @@ mod tests {
             // Unknown free space never blocks a download.
             return;
         }
-        let free = free_space(&dir).expect("df should answer on unix");
-        let err = disk_check(&dir, 1, free).expect_err("margin equals free space");
+        // `disk_check` measures the volume a second time, so an exact "margin equals free space"
+        // boundary cannot be asserted against a live filesystem: any process (a parallel test
+        // deleting its temp file, the build writing to `target/`) freeing a single byte between
+        // the two measurements turns the expected rejection into an acceptance. A margin above any
+        // plausible free space exercises the same branch deterministically.
+        let margin = u64::MAX;
+        let err = disk_check(&dir, 1, margin).expect_err("margin is above the free space");
         match err {
             DownloadError::SpaceExhausted {
                 needed,
                 available,
-                margin,
-                ..
+                margin: reported_margin,
+                dir: reported_dir,
             } => {
                 assert_eq!(needed, 1);
-                assert_eq!(margin, free);
-                assert!(available <= free);
+                assert_eq!(reported_margin, margin);
+                assert!(available > 0, "df should report some free space");
+                assert_eq!(reported_dir, dir);
             }
             other => panic!("unexpected error: {other}"),
         }
