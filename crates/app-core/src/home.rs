@@ -9,6 +9,11 @@ use rustflix_storage::LibraryRecord;
 use crate::core::AppCore;
 use crate::error::AppError;
 
+/// Items one home rail requests and shows.
+const MAX_RAIL_ITEMS: usize = 20;
+/// Wider page for the latest feed, which is split into the movie and episode rails.
+const LATEST_FEED_SIZE: usize = 40;
+
 /// Per-section failure, reduced to what the UI may show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SectionError {
@@ -35,6 +40,10 @@ pub struct HomeSection {
 impl HomeSection {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty() && self.error.is_none()
+    }
+
+    fn loaded(items: Vec<MediaItem>) -> Self {
+        Self { items, error: None }
     }
 
     fn failed(err: &AppError) -> Self {
@@ -89,35 +98,13 @@ pub async fn load(core: &AppCore) -> Result<HomeSections, AppError> {
     let client = core.client()?;
     let user_id = core.user_id()?;
 
-    // `latest_items` cannot express an item-type filter on the wire (the endpoint takes only a
-    // parent), so the type split is applied client-side after fetching a wider page.
     let (resume, latest, libraries) = tokio::join!(
-        client.resume_items(&user_id, Some(0), Some(20)),
-        client.latest_items(&user_id, None, Some(40)),
+        client.resume_items(&user_id, Some(0), Some(MAX_RAIL_ITEMS as u32)),
+        client.latest_items(&user_id, None, Some(LATEST_FEED_SIZE as u32)),
         core.libraries(),
     );
     let (recent_movies, recent_episodes) = match latest {
-        Ok(items) => {
-            let mut movies = Vec::new();
-            let mut episodes = Vec::new();
-            for item in items {
-                match item.kind {
-                    MediaKind::Movie if movies.len() < 20 => movies.push(item),
-                    MediaKind::Episode if episodes.len() < 20 => episodes.push(item),
-                    _ => {}
-                }
-            }
-            (
-                HomeSection {
-                    items: movies,
-                    error: None,
-                },
-                HomeSection {
-                    items: episodes,
-                    error: None,
-                },
-            )
-        }
+        Ok(items) => split_latest(items),
         Err(err) => {
             let err: AppError = err.into();
             (HomeSection::failed(&err), HomeSection::failed(&err))
@@ -125,10 +112,7 @@ pub async fn load(core: &AppCore) -> Result<HomeSections, AppError> {
     };
 
     let continue_watching = match resume {
-        Ok(page) => HomeSection {
-            items: page.items,
-            error: None,
-        },
+        Ok(page) => HomeSection::loaded(page.items),
         Err(err) => HomeSection::failed(&err.into()),
     };
     let (libraries, libraries_error) = match libraries {
@@ -149,6 +133,22 @@ pub async fn load(core: &AppCore) -> Result<HomeSections, AppError> {
         libraries_error,
     }
     .pick_hero())
+}
+
+/// Splits the latest-items feed into a movie rail and an episode rail.
+///
+/// `latest_items` takes no item-type filter on the wire, so both rails come from one wider page.
+fn split_latest(items: Vec<MediaItem>) -> (HomeSection, HomeSection) {
+    let mut movies = Vec::new();
+    let mut episodes = Vec::new();
+    for item in items {
+        match item.kind {
+            MediaKind::Movie if movies.len() < MAX_RAIL_ITEMS => movies.push(item),
+            MediaKind::Episode if episodes.len() < MAX_RAIL_ITEMS => episodes.push(item),
+            _ => {}
+        }
+    }
+    (HomeSection::loaded(movies), HomeSection::loaded(episodes))
 }
 
 /// Resume position for a hero item, clamped so the UI can show a progress bar.

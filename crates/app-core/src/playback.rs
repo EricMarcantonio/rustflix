@@ -5,8 +5,8 @@ use std::sync::Arc;
 use rustflix_domain::{
     EngineCapabilities, ItemId, MediaSource, PlaybackMode, PlaybackRequest, Ticks, TrackSelection,
 };
-use rustflix_ferrofin_api::{FerrofinClient, PlaybackReport};
-use rustflix_playback_core::{PlaySessionReport, ReporterFuture, SessionReporter};
+use rustflix_ferrofin_api::{ApiError, FerrofinClient, PlaybackReport};
+use rustflix_playback_core::{PlaySessionReport, PlaybackError, ReporterFuture, SessionReporter};
 use url::Url;
 
 use crate::error::AppError;
@@ -69,7 +69,8 @@ impl ApiSessionReporter {
         })
     }
 
-    fn report(&self, report: PlaySessionReport) -> PlaybackReport {
+    /// Maps one domain session report onto the API body, session id included.
+    fn api_report(&self, report: PlaySessionReport) -> PlaybackReport {
         let mut api_report = PlaybackReport::new(report.item_id, report.position_ticks)
             .for_source(report.media_source_id)
             .paused(report.is_paused)
@@ -81,37 +82,39 @@ impl ApiSessionReporter {
     }
 }
 
+/// A report that never reached the server. The controller treats this as a warning so playback
+/// keeps running; only the user-facing message is carried over.
+fn report_failed(err: ApiError) -> PlaybackError {
+    PlaybackError::ReportFailed {
+        reason: err.user_message(),
+    }
+}
+
 impl SessionReporter for ApiSessionReporter {
     fn report_start<'a>(&'a self, report: PlaySessionReport) -> ReporterFuture<'a> {
         Box::pin(async move {
             self.client
-                .report_playback_start(&self.report(report))
+                .report_playback_start(&self.api_report(report))
                 .await
-                .map_err(|err| rustflix_playback_core::PlaybackError::ReportFailed {
-                    reason: err.user_message(),
-                })
+                .map_err(report_failed)
         })
     }
 
     fn report_progress<'a>(&'a self, report: PlaySessionReport) -> ReporterFuture<'a> {
         Box::pin(async move {
             self.client
-                .report_playback_progress(&self.report(report))
+                .report_playback_progress(&self.api_report(report))
                 .await
-                .map_err(|err| rustflix_playback_core::PlaybackError::ReportFailed {
-                    reason: err.user_message(),
-                })
+                .map_err(report_failed)
         })
     }
 
     fn report_stopped<'a>(&'a self, report: PlaySessionReport) -> ReporterFuture<'a> {
         Box::pin(async move {
             self.client
-                .report_playback_stopped(&self.report(report))
+                .report_playback_stopped(&self.api_report(report))
                 .await
-                .map_err(|err| rustflix_playback_core::PlaybackError::ReportFailed {
-                    reason: err.user_message(),
-                })
+                .map_err(report_failed)
         })
     }
 }
