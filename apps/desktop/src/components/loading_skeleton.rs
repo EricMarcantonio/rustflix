@@ -1,7 +1,8 @@
 //! Loading skeletons.
 //!
-//! Skeletons keep the layout stable while a request is in flight; they are inert and never
-//! announce themselves to assistive technology.
+//! Skeletons keep the layout stable while a request is in flight. The row is a single
+//! `role="status"` region labelled "Loading" — one announcement per panel instead of one per
+//! block — and the blocks themselves are empty, so there is nothing else to read out.
 
 use dioxus::prelude::*;
 use rustflix_domain::input::LayoutMode;

@@ -194,7 +194,11 @@ pub fn App() -> Element {
         "display:flex;flex-direction:column;flex:1 1 auto;overflow-y:auto;padding-bottom:{};",
         theme::space(6)
     );
-    let status_padding = format!("{} {}", theme::space(2), theme::scale_px(24, layout));
+    let status_padding = format!(
+        "{} {}",
+        theme::space(2),
+        theme::scale_px(theme::PAGE_PADDING_PX, layout)
+    );
     let status_style = format!(
         "display:flex;flex-direction:row;justify-content:space-between;gap:{gap};padding:{pad};\
          border-top:1px solid {border};background:{surface};",

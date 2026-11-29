@@ -33,7 +33,7 @@ pub fn search(
     let page_style = format!(
         "display:flex;flex-direction:column;gap:{gap};padding:{padding};",
         gap = theme::space(4),
-        padding = theme::scale_px(24, layout),
+        padding = theme::scale_px(theme::PAGE_PADDING_PX, layout),
     );
     let title_style = theme::text(theme::FS_TITLE, theme::FW_SEMIBOLD, theme::TEXT_PRIMARY);
     let query_focused = focus_id.as_deref() == Some(ids::search_query().as_str());
@@ -89,6 +89,7 @@ pub fn search(
                 input {
                     style: "{field_style}",
                     r#type: "text",
+                    "aria-label": "Search the library",
                     placeholder: "Search the library",
                     value: "{query_signal}",
                     oninput: move |event| {
