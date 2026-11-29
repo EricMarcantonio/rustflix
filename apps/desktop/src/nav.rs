@@ -206,7 +206,11 @@ impl NavState {
         Some(previous)
     }
 
-    /// Navigates to a primary tab, replacing the stack entry that led into a detail screen.
+    /// Navigates to `screen` and forgets the history.
+    ///
+    /// Used wherever the destination is a fixed entry point rather than a step in a chain: the
+    /// navigation bar, landing on Home after a session, opening the player, and the
+    /// downloads/offline pair.
     pub fn open_tab(&mut self, screen: Screen) {
         self.stack.clear();
         self.current = screen;

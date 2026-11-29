@@ -82,10 +82,7 @@ pub fn connect(
     let hint_style = theme::text(theme::FS_SMALL, theme::FW_REGULAR, theme::WARNING);
     let error_style = theme::text(theme::FS_SMALL, theme::FW_REGULAR, theme::DANGER);
     let busy_style = theme::text(theme::FS_SMALL, theme::FW_MEDIUM, theme::ACCENT);
-    let ack_row_style = format!(
-        "display:flex;flex-direction:row;align-items:center;gap:{};",
-        theme::space(2)
-    );
+    let ack_row_style = theme::inline_row();
 
     let focused = |name: &str| focus_id.as_deref() == Some(ids::action("connect", name).as_str());
     let server_field = theme::text_field(focused("server"));
@@ -132,6 +129,7 @@ pub fn connect(
             input {
                 style: "{server_field}",
                 r#type: "text",
+                "aria-label": "Server address",
                 placeholder: "https://media.example.com",
                 value: "{server_url}",
                 oninput: move |event| server_url.set(event.value()),
@@ -140,6 +138,7 @@ pub fn connect(
             input {
                 style: "{username_field}",
                 r#type: "text",
+                "aria-label": "User name",
                 value: "{username}",
                 oninput: move |event| username.set(event.value()),
             }
@@ -147,6 +146,7 @@ pub fn connect(
             input {
                 style: "{password_field}",
                 r#type: "password",
+                "aria-label": "Password",
                 value: "{password}",
                 oninput: move |event| password.set(event.value()),
             }

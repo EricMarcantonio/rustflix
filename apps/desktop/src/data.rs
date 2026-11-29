@@ -73,6 +73,9 @@ impl<T> Loadable<T> {
     }
 }
 
+/// Id of the home row whose cards show playback progress (Continue Watching).
+pub const CONTINUE_WATCHING_ROW_ID: &str = "continue";
+
 /// One curated home row with its own independent load state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowState {

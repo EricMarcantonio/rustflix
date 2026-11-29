@@ -86,9 +86,10 @@ pub const FW_SEMIBOLD: &str = "600";
 
 // ── Spacing scale (4 px base) ────────────────────────────────────────────────────────────────
 
-/// Base unit of the spacing scale in logical pixels.
-pub const SPACING_UNIT_PX: u32 = 4;
+/// Page padding in logical pixels, scaled per [`LayoutMode`] by [`scale_px`].
+pub const PAGE_PADDING_PX: u32 = 24;
 
+/// Spacing scale, a 4 px base doubled at each second step.
 const SPACING_STEPS: [&str; 8] = ["4px", "8px", "12px", "16px", "24px", "32px", "48px", "64px"];
 
 /// Spacing token for a scale step (`1..=8`), clamped at both ends.
@@ -113,11 +114,6 @@ pub fn page() -> String {
     )
 }
 
-/// A plain surface panel.
-pub fn surface() -> String {
-    format!("background:{SURFACE};border-radius:{RADIUS_MD};")
-}
-
 /// An elevated surface panel (dialog, nav bar).
 pub fn elevated() -> String {
     format!("background:{ELEVATED};border-radius:{RADIUS_LG};")
@@ -136,16 +132,6 @@ pub fn focus_ring(focused: bool) -> String {
     } else {
         "outline:2px solid rgba(0, 0, 0, 0);outline-offset:2px;".to_owned()
     }
-}
-
-/// Card surface, with a restrained lift plus focus ring when focused.
-pub fn card(focused: bool) -> String {
-    let border = if focused { ACCENT } else { BORDER };
-    format!(
-        "background:{SURFACE};border:1px solid {border};border-radius:{RADIUS_MD};\
-         overflow:hidden;{}",
-        focus_ring(focused)
-    )
 }
 
 /// Primary action button (Play).
@@ -235,9 +221,12 @@ pub fn skeleton() -> String {
     format!("background:{ELEVATED};border-radius:{RADIUS_MD};opacity:0.75;")
 }
 
-/// Hairline divider.
-pub fn divider() -> String {
-    format!("background:{BORDER};height:1px;width:100%;")
+/// A horizontal row of controls, vertically centred (form fields, checkbox + caption).
+pub fn inline_row() -> String {
+    format!(
+        "display:flex;flex-direction:row;align-items:center;gap:{};",
+        space(2)
+    )
 }
 
 /// Text that must not wrap past its container.
@@ -288,6 +277,13 @@ mod tests {
     }
 
     #[test]
+    fn page_padding_is_on_the_spacing_scale() {
+        // 24 px is step 5 of the spacing scale; screens must not invent their own page padding.
+        assert_eq!(space(5), format!("{PAGE_PADDING_PX}px"));
+        assert_eq!(scale_px(PAGE_PADDING_PX, LayoutMode::Desktop), "24px");
+    }
+
+    #[test]
     fn focus_ring_is_visible_only_when_focused() {
         let focused = focus_ring(true);
         assert!(focused.contains(ACCENT));
@@ -301,11 +297,9 @@ mod tests {
     fn composed_styles_are_non_empty() {
         let styles = [
             page(),
-            surface(),
             elevated(),
             text(FS_BODY, FW_REGULAR, TEXT_PRIMARY),
-            card(true),
-            card(false),
+            inline_row(),
             primary_button(),
             secondary_button(),
             ghost_button(),
@@ -317,7 +311,6 @@ mod tests {
             scroller(),
             badge(),
             skeleton(),
-            divider(),
             truncate(),
             backdrop_fade(),
         ];
