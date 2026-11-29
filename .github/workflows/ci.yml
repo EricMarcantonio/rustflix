@@ -1,56 +1,96 @@
 name: ci
 
+# Effective Rust CI for a workspace that cannot build its GPU UI target on Linux.
+#
+# Caching follows the pattern already proven in `ice-booking/.github/workflows/deploy.yml`:
+# `Swatinem/rust-cache` keyed by `Cargo.lock` through a `shared-key`, `cache-on-failure` so a red
+# run still warms the next one, and `CARGO_INCREMENTAL=0` so the archive stays small. Toolchain and
+# tool versions are pinned in files (`rust-toolchain.toml`), not duplicated here.
+
 on:
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# A new push to the same branch makes the previous run pointless: cancel it instead of paying for
+# two full test runs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  CARGO_BUILD_JOBS: 2
   CARGO_TERM_COLOR: always
+  # CI never reuses the build directory between runs, so incremental artifacts only bloat the cache.
+  CARGO_INCREMENTAL: "0"
+  # Keep parity with the documented local policy (ADR-0008: 16 GB development machine).
+  CARGO_BUILD_JOBS: "2"
 
 jobs:
-  headers:
-    name: format + dependency policy
+  format:
+    name: format + manifest policy
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
-      - name: deny wildcard / git dependencies
+      - name: reject wildcard and git dependencies
         run: |
           if grep -RnE '(version|git)\s*=\s*"\*"' --include=Cargo.toml .; then
-            echo "wildcard dependency versions are not allowed"; exit 1
+            echo "::error::wildcard dependency versions are not allowed; pin a version"
+            exit 1
           fi
 
   core:
-    name: core crates (linux)
+    name: clippy + tests (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # Restores the registry, the git index and target/, keyed by Cargo.lock. Pull-request runs
+      # only read the cache; `main` saves it, so a green main run warms every open PR.
+      # `cache-on-failure` keeps a red run from throwing away the dependency build it just paid for.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-linux
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # `rusqlite` is built with `bundled`, so no system SQLite is required.
+      - name: clippy (all crates that build without a GPU)
+        run: cargo clippy --workspace --exclude rustflix-desktop --all-targets -- -D warnings
+
+      - name: tests
+        run: cargo test --workspace --exclude rustflix-desktop
+
+  desktop:
+    # `dioxus-native` needs a GPU-capable macOS host, and this private repository is not allocated
+    # GitHub-hosted macOS runners (the job is cancelled before a runner is assigned). The UI shell
+    # is therefore verified on the macOS development machine; enable it here by setting the
+    # repository variable ENABLE_MACOS_CI=true once macOS minutes are available.
+    name: native UI shell (macos)
+    if: ${{ vars.ENABLE_MACOS_CI == 'true' }}
+    runs-on: macos-14
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
-      - name: clippy (all crates except the GPU UI)
-        run: cargo clippy --workspace --exclude rustflix-desktop --all-targets -- -D warnings
-      - name: tests (scoped, no GPU required)
-        run: cargo test --workspace --exclude rustflix-desktop
-
-  # The native UI shell is intentionally not built in CI: GitHub-hosted macOS runners are not
-  # allocated to this private repository (`macos-14` jobs are cancelled before a runner is
-  # assigned), and `dioxus-native` needs a GPU-capable macOS host. It is verified on the macOS
-  # development machine instead; see docs/STATUS.md checkpoint C5. Re-add this job if the
-  # repository gains macOS runner minutes:
-  #
-  #   desktop:
-  #     runs-on: macos-14
-  #     steps:
-  #       - uses: actions/checkout@v4
-  #       - uses: dtolnay/rust-toolchain@stable
-  #       - run: cargo clippy -p rustflix-desktop --all-targets -- -D warnings
-  #       - run: cargo test -p rustflix-desktop
-  #       - run: cargo build -p rustflix-desktop
+        with:
+          shared-key: desktop-macos
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy -p rustflix-desktop --all-targets -- -D warnings
+      - run: cargo test -p rustflix-desktop
+      - run: cargo build -p rustflix-desktop
