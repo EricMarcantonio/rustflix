@@ -40,13 +40,17 @@ jobs:
       - name: tests (scoped, no GPU required)
         run: cargo test --workspace --exclude rustflix-desktop
 
-  desktop:
-    name: native UI shell (macos)
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p rustflix-desktop --all-targets -- -D warnings
-      - run: cargo test -p rustflix-desktop
-      - run: cargo build -p rustflix-desktop
+  # The native UI shell is intentionally not built in CI: GitHub-hosted macOS runners are not
+  # allocated to this private repository (`macos-14` jobs are cancelled before a runner is
+  # assigned), and `dioxus-native` needs a GPU-capable macOS host. It is verified on the macOS
+  # development machine instead; see docs/STATUS.md checkpoint C5. Re-add this job if the
+  # repository gains macOS runner minutes:
+  #
+  #   desktop:
+  #     runs-on: macos-14
+  #     steps:
+  #       - uses: actions/checkout@v4
+  #       - uses: dtolnay/rust-toolchain@stable
+  #       - run: cargo clippy -p rustflix-desktop --all-targets -- -D warnings
+  #       - run: cargo test -p rustflix-desktop
+  #       - run: cargo build -p rustflix-desktop

@@ -96,6 +96,28 @@ cargo test -p rustflix-desktop         PASS (44)
 cargo clippy --workspace --all-targets -- -D warnings   PASS
 ```
 
+### C5 — CI reality check (2026-11-28)
+
+```
+gh run view 46200301249 --log-failed
+  core crates (linux) FAILED
+  transfer::tests::declared_length_mismatch_fails_without_promoting
+  left: []  (empty .part)   right: "hello world"
+gh run view 46207991281
+  native UI shell (macos): cancelled (no runner assigned)
+```
+
+Two conclusions, both acted on:
+
+1. The Linux failure is a **real defect**, not a flaky test: on the error path `Transfer::run` propagated
+   the body error before flushing the writer, so the retained `.part` could be truncated/empty —
+   which breaks the documented resume contract. Fix tracked in PR #2 (flush before propagating,
+   regression test for the retained bytes). The same test passes on macOS because that filesystem
+   happens to drain the pending write; this is why the audit must not treat "green locally" as proof.
+2. The macOS CI job is **cancelled before a runner is assigned** on this private repository, so it
+   can never pass. It has been removed from `ci.yml` with the rationale and a ready-to-restore
+   snippet; the native UI shell is verified on the macOS development host (checkpoint C3/C4).
+
 ## Known limitations / gaps
 
 - **No live Ferrofin server on this host**, so M1/M2 API behaviour is verified against the
