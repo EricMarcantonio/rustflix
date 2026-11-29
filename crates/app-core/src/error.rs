@@ -51,7 +51,7 @@ impl AppError {
                 "The media engine is not available on this device.".to_owned()
             }
             Self::DownloadsUnavailable => "Downloads are not available in this build.".to_owned(),
-            Self::InvalidInput { field, .. } => format!("Please check the {field}."),
+            Self::InvalidInput { field, message } => invalid_input_message(field, message),
         }
     }
 
@@ -72,9 +72,55 @@ impl AppError {
     }
 }
 
+/// Longest `InvalidInput` detail worth quoting in the UI. Anything longer is a server or engine
+/// message that was pasted in, not a sentence written here.
+const MAX_DETAIL_CHARS: usize = 120;
+
+/// Renders [`AppError::InvalidInput`] for the UI: it always names the field, and adds the
+/// `message` as detail only when that message is safe to show.
+fn invalid_input_message(field: &str, message: &str) -> String {
+    match quotable_detail(message) {
+        Some(detail) => format!("{}: {}.", label(field), detail.trim_end_matches('.')),
+        // The field name alone still tells the user what to look at.
+        None => format!("Please check the {field}."),
+    }
+}
+
+/// The message text if it is one of ours, or `None` when it could be anything the wire handed us.
+///
+/// `InvalidInput` is public, so a caller may fill `message` with a server reply.
+/// A URL, a path, an `@`, a control character or a paragraph is treated as "not ours": quoting it
+/// would put a server address, a token or a local path in front of the user.
+fn quotable_detail(message: &str) -> Option<&str> {
+    let detail = message.trim();
+    let is_private = detail.is_empty()
+        || detail.chars().count() > MAX_DETAIL_CHARS
+        || detail.contains("://")
+        || detail.contains('@')
+        || detail.contains('/')
+        || detail.chars().any(char::is_control);
+    (!is_private).then_some(detail)
+}
+
+/// Upper-cases the first character so a field name reads as a label rather than a fragment.
+fn label(field: &str) -> String {
+    let mut chars = field.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invalid(field: &'static str, message: &str) -> AppError {
+        AppError::InvalidInput {
+            field,
+            message: message.to_owned(),
+        }
+    }
 
     #[test]
     fn unconnected_errors_are_actionable() {
@@ -87,12 +133,48 @@ mod tests {
     }
 
     #[test]
-    fn invalid_input_names_the_field_only() {
-        let err = AppError::InvalidInput {
-            field: "password",
-            message: "hidden detail".into(),
-        };
-        assert_eq!(err.user_message(), "Please check the password.");
-        assert!(!err.user_message().contains("hidden detail"));
+    fn invalid_input_names_the_field_and_keeps_our_own_detail() {
+        // The exact wording `AppCore::play_offline` reports an undownloaded item with.
+        assert_eq!(
+            invalid(
+                "offline item",
+                "this item is not downloaded; download it before playing offline"
+            )
+            .user_message(),
+            "Offline item: this item is not downloaded; download it before playing offline."
+        );
+        assert_eq!(
+            invalid("stream URL", "unsupported scheme `file`").user_message(),
+            "Stream URL: unsupported scheme `file`."
+        );
+    }
+
+    #[test]
+    fn invalid_input_drops_a_message_that_could_carry_a_secret_or_a_path() {
+        for message in [
+            "GET http://10.0.0.5:8096/Items failed",
+            "https://ferrofin.example/Items?api_key=token-abc",
+            "token-abc@ferrofin.example",
+            "/Users/eric/.local/share/rustflix/rustflix.sqlite",
+            "denied\nby the server",
+        ] {
+            let rendered = invalid("stream URL", message).user_message();
+            assert_eq!(rendered, "Please check the stream URL.", "for {message:?}");
+            assert!(!rendered.contains("token"), "for {message:?}");
+            assert!(rendered.contains("stream URL"), "for {message:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_input_drops_an_empty_or_overlong_message() {
+        assert_eq!(
+            invalid("password", "   ").user_message(),
+            "Please check the password."
+        );
+        let overlong = "x".repeat(MAX_DETAIL_CHARS + 1);
+        assert_eq!(
+            invalid("password", &overlong).user_message(),
+            "Please check the password."
+        );
     }
 }
