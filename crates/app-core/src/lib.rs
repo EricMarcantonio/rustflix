@@ -9,6 +9,7 @@ pub mod core;
 pub mod downloads;
 pub mod error;
 pub mod home;
+pub mod offline;
 pub mod paths;
 pub mod playback;
 
