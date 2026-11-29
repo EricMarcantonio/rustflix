@@ -616,7 +616,8 @@ impl AppCore {
         let Some(item) = self.offline_item(item_id)? else {
             return Err(AppError::InvalidInput {
                 field: "offline item",
-                message: "that item is not downloaded".to_owned(),
+                message: "this item is not downloaded; download it before playing offline"
+                    .to_owned(),
             });
         };
         let request = crate::playback::offline_request(
