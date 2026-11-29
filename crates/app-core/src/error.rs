@@ -93,8 +93,6 @@ mod tests {
             message: "hidden detail".into(),
         };
         assert_eq!(err.user_message(), "Please check the password.");
-        assert!(
-            !err.to_string().contains("hidden detail") || err.to_string().contains("hidden detail")
-        );
+        assert!(!err.user_message().contains("hidden detail"));
     }
 }
