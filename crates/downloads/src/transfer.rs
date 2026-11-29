@@ -9,6 +9,9 @@
 //!   equal to the previously declared length; everything else truncates and restarts at 0;
 //! * promotion is a single `rename` after the length validates;
 //! * the only paths written are the caller-provided `.part` path and its final name;
+//! * the `.part` file is flushed **and** synced on every path — before an error is returned, and
+//!   before the `rename` — so its length always equals the bytes that arrived (the resume anchor)
+//!   and a promotion can never publish a file whose data is still buffered;
 //! * cancellation is honoured between chunks, applies a [`CancelBehaviour`] to the `.part` file
 //!   and always reports [`DownloadError::Cancelled`];
 //! * nothing here logs, formats or returns the bearer token, and URLs in errors are redacted.
@@ -19,6 +22,7 @@
 //! `.part` file" policy.
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -192,6 +196,11 @@ impl<'a> Transfer<'a> {
 
     /// Streams the body into `target.part_path`, validates the length and promotes the file.
     ///
+    /// The body result never short-circuits the finalise step: the `.part` file is flushed and
+    /// synced exactly once after the loop, on success and on failure alike, and only then is the
+    /// body error propagated. A finalise failure is itself an error — a `.part` the OS may not
+    /// hold is never reported as a success.
+    ///
     /// Every failure except [`DownloadError::Cancelled`] keeps the `.part` file for a later
     /// resume; cancellation applies the [`CancelBehaviour`].
     pub async fn run<F>(self, mut on_event: F) -> Result<TransferOutcome, DownloadError>
@@ -218,19 +227,35 @@ impl<'a> Transfer<'a> {
         };
         let mut response = inbound.response;
 
-        if let Err(error) = self
+        // The body result must never `?` past the finalise step below: `tokio::fs::File` copies
+        // every write into an internal buffer and returns `Ready` as soon as the blocking task is
+        // spawned, so bytes can still be in flight when a write "completes". Dropping the file on
+        // the error path loses them and leaves a `.part` that is shorter than the bytes that
+        // arrived — and the `.part` length is the resume anchor (ADR-0004). Finalise exactly once,
+        // on success and on failure alike, before any outcome is reported.
+        let body_result = self
             .stream_body(&mut response, &mut file, &context, &mut on_event)
-            .await
-        {
-            return Err(self.abort_on_error(error).await);
-        }
-
-        file.flush()
-            .await
-            .map_err(|error| DownloadError::io(self.target.part_path, error))?;
+            .await;
+        let finalised = finalise(&mut file, self.target.part_path).await;
         drop(file);
 
-        self.promote(context.total, &mut on_event).await
+        match (body_result, finalised) {
+            (Ok(()), Ok(())) => self.promote(context.total, &mut on_event).await,
+            // A failed flush is a failed download: never report success for a `.part` that the
+            // OS may not hold.
+            (Ok(()), Err(error)) => Err(error),
+            (Err(error), Ok(())) => Err(self.abort_on_error(error).await),
+            (Err(error), Err(finalise_error)) => {
+                // The body error is the cause the caller needs; the failed finalise is recorded
+                // rather than swallowed, and the `.part` file is kept for a resume either way.
+                tracing::warn!(
+                    path = %self.target.part_path.display(),
+                    %finalise_error,
+                    "could not finalise the partial download after a failed transfer"
+                );
+                Err(self.abort_on_error(error).await)
+            }
+        }
     }
 
     /// Creates the directory that holds the `.part` file when it does not exist yet.
@@ -621,6 +646,63 @@ async fn open_for(part_path: &Path, offset: u64) -> Result<File, DownloadError> 
     }
 }
 
+/// Pushes every buffered byte of the `.part` file to the OS and then to stable storage.
+///
+/// `flush` is what waits for the blocking write a `tokio::fs::File` deferred; `sync_all` is what
+/// makes the length survive a crash in the window before the `rename`, so promotion can never
+/// publish a file whose data is still only in the page cache. Both run on every path — success,
+/// failure and cancellation — because the `.part` length is the resume anchor either way.
+///
+/// The parent directory is deliberately not synced: rename durability across a power cut is
+/// outside the MVP scope (ADR-0004).
+async fn finalise(file: &mut File, part_path: &Path) -> Result<(), DownloadError> {
+    file.flush()
+        .await
+        .map_err(|error| finalise_error(part_path, "flush", error))?;
+    file.sync_all()
+        .await
+        .map_err(|error| finalise_error(part_path, "sync", error))
+}
+
+/// Names the failed finalise step while keeping the OS error reachable as the `source`.
+#[derive(Debug)]
+struct FinaliseError {
+    step: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for FinaliseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not finalise the partial download ({} failed): {}",
+            self.step, self.source
+        )
+    }
+}
+
+impl std::error::Error for FinaliseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// A `.part` file that could not be finalised is an [`DownloadError::Io`] on that file: the
+/// download did not succeed, the bytes that did arrive stay on disk for a retry, and the message
+/// says which step failed. `DownloadError` itself is unchanged (public API frozen).
+fn finalise_error(part_path: &Path, step: &'static str, error: io::Error) -> DownloadError {
+    DownloadError::io(
+        part_path,
+        io::Error::new(
+            error.kind(),
+            FinaliseError {
+                step,
+                source: error,
+            },
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +766,13 @@ mod tests {
 
         fn part_exists(&self) -> bool {
             self.part_path().exists()
+        }
+
+        /// Length of the `.part` file as the OS reports it, `0` when it does not exist.
+        fn part_len(&self) -> u64 {
+            std::fs::metadata(self.part_path())
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
         }
 
         fn read_final(&self) -> Vec<u8> {
@@ -972,6 +1061,90 @@ mod tests {
         assert_eq!(
             std::fs::read(fixture.part_path()).expect("part kept for retry"),
             BODY
+        );
+        assert_eq!(
+            fixture.part_len(),
+            BODY.len() as u64,
+            "the kept .part length must be the resume offset"
+        );
+    }
+
+    /// Regression for the Linux CI failure on PR #2.
+    ///
+    /// `tokio::fs::File` copies writes into an internal buffer and only hands them to the OS from
+    /// a blocking task, so a `?` between the write loop and the flush drops bytes that already
+    /// counted towards the transfer. The `.part` is the resume anchor (ADR-0004): after a
+    /// `SizeMismatch` its length must equal the bytes received and its content must be exactly
+    /// what the server sent. Multi-chunk on purpose — a single write that happens to finish is
+    /// what hid this on macOS.
+    #[tokio::test]
+    async fn size_mismatch_leaves_every_received_byte_on_disk_for_resume() {
+        let body: Vec<u8> = (0..128 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let declared = body.len() as u64 + 1024 * 1024;
+        let fixture = Fixture::new(vec![MockResponse::ok(body.clone()).chunked(8 * 1024, 0)]).await;
+
+        let error = transfer(
+            &fixture.client,
+            &fixture.request(Some(declared)),
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
+            &CancelToken::new(),
+            |_event| {},
+        )
+        .await
+        .expect_err("an under-delivering body must fail");
+
+        assert!(matches!(
+            error,
+            DownloadError::SizeMismatch {
+                expected,
+                actual
+            } if expected == declared && actual == body.len() as u64
+        ));
+        assert!(!fixture.final_path().exists(), "must not promote");
+        assert_eq!(
+            fixture.part_len(),
+            body.len() as u64,
+            "every byte that arrived must be on disk when the error is returned"
+        );
+        assert_eq!(
+            std::fs::read(fixture.part_path()).expect("part kept for retry"),
+            body,
+            "the kept .part must be resumable from its own length"
+        );
+    }
+
+    /// The other error raised from inside the body loop: the chunk after the advertised length is
+    /// never written, and the bytes that were accepted are still on disk when the error returns.
+    #[tokio::test]
+    async fn too_large_keeps_the_accepted_bytes_and_never_exceeds_the_declared_length() {
+        // The 10 ms gap keeps the 4-byte writes in separate reads, so the chunk that crosses the
+        // advertised length is the second one (same technique as the cancellation tests).
+        let fixture = Fixture::new(vec![MockResponse::ok(BODY).chunked(4, 10)]).await;
+
+        let error = transfer(
+            &fixture.client,
+            &fixture.request(Some(5)),
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
+            &CancelToken::new(),
+            |_event| {},
+        )
+        .await
+        .expect_err("a body longer than the declared length must fail");
+
+        assert!(matches!(
+            error,
+            DownloadError::TooLarge {
+                expected: 5,
+                actual: 8
+            }
+        ));
+        assert!(!fixture.final_path().exists(), "must not promote");
+        assert_eq!(fixture.part_len(), 4, "only the accepted chunk is written");
+        assert_eq!(
+            std::fs::read(fixture.part_path()).expect("part kept for retry"),
+            &BODY[..4]
         );
     }
 
