@@ -7,12 +7,19 @@
 use std::sync::Arc;
 
 use rustflix_auth::{AuthService, CredentialStore, FileCredentialStore, Session};
-use rustflix_domain::{ItemId, LibraryId, MediaItem, MediaKind, ServerInfo, ServerProfile, UserId};
-use rustflix_ferrofin_api::{
-    DeviceInfo, FerrofinClient, ImageRequest, ItemsPage, ItemsQuery, Password, SortOrder,
+use rustflix_domain::{
+    EngineCapabilities, ImageKind, ItemId, LibraryId, MediaItem, MediaKind, PlaybackRequest,
+    PlaybackSource, ServerId, ServerInfo, ServerProfile, Ticks, TrackSelection, UserId,
 };
-use rustflix_playback_core::{PlaybackController, PlaybackSnapshot};
-use rustflix_storage::{Database, LibraryRecord, MediaCacheRepo, ServerProfileRepo, SettingsRepo};
+use rustflix_ferrofin_api::{
+    DeviceInfo, FerrofinClient, ImageRequest, ItemsPage, ItemsQuery, Password, PlaybackInfo,
+    SortOrder,
+};
+use rustflix_playback_core::{PlaybackController, PlaybackError, PlaybackSnapshot};
+use rustflix_storage::{
+    Database, DownloadRepo, LibraryRecord, LibraryRepo, MediaCacheRepo, ServerProfileRepo,
+    SettingsRepo,
+};
 use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
@@ -29,6 +36,13 @@ pub const MAX_SEASONS: usize = 20;
 pub const MAX_EPISODES: usize = 200;
 /// Artwork width requested for poster cards.
 pub const POSTER_WIDTH: u32 = 400;
+
+/// Ordering field for name-sorted grids.
+const SORT_BY_NAME: &str = "SortName";
+/// Ordering field that keeps seasons and episodes in server order.
+const SORT_BY_INDEX: &str = "IndexNumber";
+/// Search hits shown at once; search is a type-ahead, so one page is enough.
+const SEARCH_PAGE_SIZE: u32 = 50;
 
 const CLIENT_NAME: &str = "RustFlix";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -103,10 +117,10 @@ struct ActiveSession {
 struct AppCoreState {
     paths: AppPaths,
     profiles: ServerProfileRepo,
-    libraries: rustflix_storage::LibraryRepo,
+    libraries: LibraryRepo,
     media: MediaCacheRepo,
     settings: SettingsRepo,
-    download_repo: rustflix_storage::DownloadRepo,
+    download_repo: DownloadRepo,
     downloads: crate::downloads::Downloads,
     credentials: Arc<dyn CredentialStore>,
     device: DeviceInfo,
@@ -128,7 +142,7 @@ impl AppCore {
         let settings = SettingsRepo::new(db.clone());
         let device_id = device_id(&settings)?;
         let device = DeviceInfo::new(CLIENT_NAME, hostname(), device_id, CLIENT_VERSION);
-        let download_repo = rustflix_storage::DownloadRepo::new(db.clone());
+        let download_repo = DownloadRepo::new(db.clone());
         let downloads = crate::downloads::Downloads::new(
             paths.download_dir.clone(),
             rustflix_storage::SqliteDownloadStore::shared(download_repo.clone()),
@@ -136,7 +150,7 @@ impl AppCore {
         );
         let inner = AppCoreState {
             profiles: ServerProfileRepo::new(db.clone()),
-            libraries: rustflix_storage::LibraryRepo::new(db.clone()),
+            libraries: LibraryRepo::new(db.clone()),
             media: MediaCacheRepo::new(db),
             settings,
             download_repo,
@@ -165,7 +179,7 @@ impl AppCore {
         &self.inner.downloads
     }
 
-    pub(crate) fn inner_download_repo(&self) -> &rustflix_storage::DownloadRepo {
+    pub(crate) fn inner_download_repo(&self) -> &DownloadRepo {
         &self.inner.download_repo
     }
 
@@ -207,6 +221,7 @@ impl AppCore {
             .ok_or(AppError::NotConnected)
     }
 
+    /// Client for a server address that has no session yet.
     fn base_client(&self, url: &Url) -> Result<FerrofinClient, AppError> {
         Ok(FerrofinClient::builder(url.as_str())
             .device(self.inner.device.clone())
@@ -225,41 +240,34 @@ impl AppCore {
     ) -> Result<(Url, ServerInfo), AppError> {
         let url = ServerProfile::from_url_str(server_url, allow_insecure_http)?;
         let client = self.base_client(&url)?;
-        let health = client.health().await?;
-        Ok((url, health.info))
+        let info = health_check(&client).await?;
+        Ok((url, info))
     }
 
     /// URL → health check → login → persisted profile/token → active session.
     pub async fn connect(&self, request: ConnectRequest) -> Result<ConnectedServer, AppError> {
-        let url = ServerProfile::from_url_str(&request.server_url, request.allow_insecure_http)?;
+        let ConnectRequest {
+            server_url,
+            display_name,
+            username,
+            password,
+            allow_insecure_http,
+        } = request;
+        let url = ServerProfile::from_url_str(&server_url, allow_insecure_http)?;
         let base = self.base_client(&url)?;
-        let health = base.health().await?;
+        let info = health_check(&base).await?;
+        let profile = ServerProfile::new(display_name, url, allow_insecure_http)?;
 
-        let mut profile = ServerProfile::new(
-            request.display_name.clone(),
-            url,
-            request.allow_insecure_http,
-        )?;
-        profile.last_connected_unix = Some(now_unix());
-
-        let auth = self.auth(base.clone());
-        let session = auth
-            .login(
-                profile.id,
-                &request.username,
-                &Password::new(request.password.clone()),
-            )
+        let session = self
+            .auth(base.clone())
+            .login(profile.id, &username, &Password::new(password))
             .await?;
-
-        profile.user_id = Some(session.user_id.clone());
-        profile.user_name = Some(session.user_name.clone());
-        self.save_profile(&profile)?;
-
         let client = base.with_token(session.token.clone());
-        self.activate(profile.clone(), &session, client);
+        let profile = self.adopt_session(profile, &session, client).await?;
+
         Ok(ConnectedServer {
             profile,
-            info: health.info,
+            info,
             user_id: session.user_id,
             user_name: session.user_name,
         })
@@ -267,27 +275,23 @@ impl AppCore {
 
     /// Restores the most recently used profile and its stored token, without a password prompt.
     pub async fn restore(&self) -> Result<Option<ConnectedServer>, AppError> {
-        let profiles = self.list_profiles()?;
-        let Some(profile) = profiles.into_iter().next() else {
+        let Some(profile) = self.list_profiles()?.into_iter().next() else {
             return Ok(None);
         };
         let base = self.base_client(&profile.base_url)?;
-        let auth = self.auth(base.clone());
-        let Some(session) = auth.session(profile.id).await? else {
+        let Some(session) = self.auth(base.clone()).session(profile.id).await? else {
             return Ok(None);
         };
         let client = base.with_token(session.token.clone());
-        let mut profile = profile;
-        profile.user_id = Some(session.user_id.clone());
-        profile.user_name = Some(session.user_name.clone());
-        profile.last_connected_unix = Some(now_unix());
-        self.save_profile(&profile)?;
-        self.activate(profile.clone(), &session, client.clone());
+        let profile = self
+            .adopt_session(profile, &session, client.clone())
+            .await?;
 
         let info = match client.server_info().await {
             Ok(info) => info,
             Err(err) if err.is_auth_failure() => {
-                self.sign_out_local(false)?;
+                // The stored token is dead: drop the session so the UI shows the sign-in screen.
+                self.sign_out(false).await?;
                 return Err(err.into());
             }
             // A stale cache of server info is not worth failing the restore over.
@@ -301,14 +305,27 @@ impl AppCore {
         }))
     }
 
-    fn activate(&self, profile: ServerProfile, session: &Session, client: FerrofinClient) {
-        let mut guard = self
-            .inner
-            .active
-            .try_write()
-            .expect("session write lock is only taken briefly");
+    /// Stamps `session` onto `profile`, persists it and makes it the active session.
+    async fn adopt_session(
+        &self,
+        mut profile: ServerProfile,
+        session: &Session,
+        client: FerrofinClient,
+    ) -> Result<ServerProfile, AppError> {
+        profile.user_id = Some(session.user_id.clone());
+        profile.user_name = Some(session.user_name.clone());
+        profile.last_connected_unix = Some(now_unix());
+        self.save_profile(&profile)?;
+        self.activate(&profile, session, client).await;
+        Ok(profile)
+    }
+
+    /// Makes `profile` the active session. Awaits the write lock so a concurrent reader can
+    /// never turn activation into a panic.
+    async fn activate(&self, profile: &ServerProfile, session: &Session, client: FerrofinClient) {
+        let mut guard = self.inner.active.write().await;
         *guard = Some(ActiveSession {
-            profile,
+            profile: profile.clone(),
             user_id: session.user_id.clone(),
             user_name: session.user_name.clone(),
             client,
@@ -316,30 +333,28 @@ impl AppCore {
     }
 
     /// Clears the active session; `forget_credential` also deletes the stored token.
+    ///
+    /// Returns whether a stored credential was removed.
     pub async fn sign_out(&self, forget_credential: bool) -> Result<bool, AppError> {
-        self.sign_out_local(forget_credential)
+        let Some(profile) = self.take_active_profile().await else {
+            return Ok(false);
+        };
+        if !forget_credential {
+            return Ok(false);
+        }
+        // The credential store is synchronous underneath, so sign-out has no await point that
+        // could leave a half-cleared session behind.
+        self.inner.credentials.remove(profile.id)?;
+        Ok(true)
     }
 
-    fn sign_out_local(&self, forget_credential: bool) -> Result<bool, AppError> {
-        let profile = self
-            .inner
+    async fn take_active_profile(&self) -> Option<ServerProfile> {
+        self.inner
             .active
-            .try_write()
-            .ok()
-            .and_then(|mut guard| guard.take())
-            .map(|active| active.profile);
-        let removed = match profile {
-            Some(profile) if forget_credential => {
-                let store = Arc::clone(&self.inner.credentials);
-                // The store is synchronous underneath; sign-out therefore needs no extra await
-                // point and cannot leave a half-cleared session behind.
-                store.remove(profile.id)?;
-                true
-            }
-            Some(_) => false,
-            None => false,
-        };
-        Ok(removed)
+            .write()
+            .await
+            .take()
+            .map(|active| active.profile)
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ServerProfile>, AppError> {
@@ -350,7 +365,11 @@ impl AppCore {
         Ok(self.inner.profiles.upsert(profile)?)
     }
 
-    pub fn remove_profile(&self, id: rustflix_domain::ServerId) -> Result<bool, AppError> {
+    /// Deletes a saved profile and its stored token.
+    ///
+    /// Removing the credential is best effort: an unreadable credential file must not keep the
+    /// profile row alive, and without the row the token is unreachable anyway.
+    pub fn remove_profile(&self, id: ServerId) -> Result<bool, AppError> {
         let _ = self.inner.credentials.remove(id);
         Ok(self.inner.profiles.delete(id)?)
     }
@@ -359,24 +378,8 @@ impl AppCore {
         let client = self.client()?;
         let user_id = self.user_id()?;
         let views = client.user_views(&user_id).await?;
-        let records: Vec<LibraryRecord> = views
-            .into_iter()
-            .map(|item| LibraryRecord {
-                id: LibraryId::new(item.id.as_str()),
-                name: item.name,
-                collection_type: item.collection_type.clone(),
-                image_tag: item.primary_image_tag,
-            })
-            .collect();
-        if let Some(profile) = self.active_profile() {
-            let repo = self.inner.libraries.clone();
-            let records_for_db = records.clone();
-            let now = now_unix();
-            let _ = tokio::task::spawn_blocking(move || {
-                repo.replace_for_server(profile.id, &records_for_db, now)
-            })
-            .await;
-        }
+        let records: Vec<LibraryRecord> = views.into_iter().map(library_record).collect();
+        self.persist_libraries(&records).await;
         Ok(records)
     }
 
@@ -390,15 +393,7 @@ impl AppCore {
     ) -> Result<ItemsPage, AppError> {
         let client = self.client()?;
         let user_id = self.user_id()?;
-        let mut query = ItemsQuery::in_parent(ItemId::new(library.as_str()))
-            .page(start_index, PAGE_SIZE)
-            .with_sort(
-                sort.map(|(by, _)| by).unwrap_or("SortName"),
-                sort.map(|(_, order)| order).unwrap_or(SortOrder::Ascending),
-            );
-        if let Some(kind) = kind {
-            query = query.of_types([kind.as_str().to_owned()]);
-        }
+        let query = paged_children_query(library.as_str(), kind, sort, start_index);
         let page = client.items(&user_id, &query).await?;
         self.cache_items(&page.items).await;
         Ok(page)
@@ -419,21 +414,24 @@ impl AppCore {
         }
         let client = self.client()?;
         let user_id = self.user_id()?;
-        let mut query = ItemsQuery::new()
+        let kinds = match kind {
+            Some(kind) => vec![kind],
+            // Searches are for things you can open and play, not for internal folders.
+            None => vec![MediaKind::Movie, MediaKind::Series],
+        };
+        let query = ItemsQuery::new()
             .search(term)
-            .page(0, 50)
-            .with_sort("SortName", SortOrder::Ascending);
-        if let Some(kind) = kind {
-            query = query.of_types([kind.as_str().to_owned()]);
-        } else {
-            query = query.of_types([MediaKind::Movie.as_str(), MediaKind::Series.as_str()]);
-        }
+            .page(0, SEARCH_PAGE_SIZE)
+            .with_sort(SORT_BY_NAME, SortOrder::Ascending)
+            .of_types(type_filter(&kinds));
         let page = client.items(&user_id, &query).await?;
         self.cache_items(&page.items).await;
         Ok(page.items)
     }
 
-    /// Item details, preferring the cache but refreshing in the background on a miss.
+    /// Item details straight from the server, written through to the cache.
+    ///
+    /// Always asks the server; [`Self::cached_item`] is what serves an instant first paint.
     pub async fn item(&self, item_id: &ItemId) -> Result<MediaItem, AppError> {
         let client = self.client()?;
         let user_id = self.user_id()?;
@@ -475,21 +473,14 @@ impl AppCore {
         let client = self.client()?;
         let user_id = self.user_id()?;
         let seasons_page = client
-            .items(
-                &user_id,
-                &ItemsQuery::in_parent(series_id.clone())
-                    .of_types([MediaKind::Season.as_str()])
-                    .with_sort("IndexNumber", SortOrder::Ascending),
-            )
+            .items(&user_id, &index_ordered_query(series_id, MediaKind::Season))
             .await?;
         let mut out = Vec::new();
         for season in seasons_page.items.into_iter().take(MAX_SEASONS) {
             let episodes_page = client
                 .items(
                     &user_id,
-                    &ItemsQuery::in_parent(season.id.clone())
-                        .of_types([MediaKind::Episode.as_str()])
-                        .with_sort("IndexNumber", SortOrder::Ascending),
+                    &index_ordered_query(&season.id, MediaKind::Episode),
                 )
                 .await?;
             let episodes: Vec<MediaItem> =
@@ -504,20 +495,24 @@ impl AppCore {
     pub async fn season_episodes(&self, season_id: &ItemId) -> Result<Vec<MediaItem>, AppError> {
         let page = self
             .library_items(
-                &rustflix_domain::LibraryId::new(season_id.as_str()),
+                &LibraryId::new(season_id.as_str()),
                 Some(MediaKind::Episode),
-                Some(("IndexNumber", SortOrder::Ascending)),
+                Some((SORT_BY_INDEX, SortOrder::Ascending)),
                 0,
             )
             .await?;
         Ok(page.items.into_iter().take(MAX_EPISODES).collect())
     }
 
-    /// Artwork URL; `tag` makes the URL immutable so an image cache can key on it.
+    /// Artwork URL for an item.
+    ///
+    /// `tag` makes the URL immutable so an image cache can key on it. Returns `None` instead of
+    /// an error when there is no session or the item has no artwork: a card that cannot find its
+    /// poster must still render.
     pub fn image_url(
         &self,
         item_id: &ItemId,
-        kind: rustflix_domain::ImageKind,
+        kind: ImageKind,
         tag: Option<&str>,
         width: Option<u32>,
     ) -> Result<Option<Url>, AppError> {
@@ -542,7 +537,7 @@ impl AppCore {
     pub async fn prepare_playback(
         &self,
         item_id: &ItemId,
-        capabilities: &rustflix_domain::EngineCapabilities,
+        capabilities: &EngineCapabilities,
     ) -> Result<PreparedPlayback, AppError> {
         let client = self.client()?;
         let user_id = self.user_id()?;
@@ -558,26 +553,20 @@ impl AppCore {
             )
             .await?;
 
-        let plan = select_source_plan(&info.media_sources, capabilities).ok_or_else(|| {
-            AppError::Playback(rustflix_playback_core::PlaybackError::NoCompatibleSource {
-                source_id: info
-                    .media_sources
-                    .first()
-                    .map(|source| source.id.clone())
-                    .unwrap_or_else(|| item_id.to_string()),
-            })
-        })?;
+        let plan = select_source_plan(&info.media_sources, capabilities)
+            .ok_or_else(|| no_compatible_source(&info, item_id))?;
+        // A plan can only name a source the response carried; this branch is defensive.
         let source = info
             .source(&plan.media_source_id)
-            .ok_or_else(|| AppError::NotConnected)?;
+            .ok_or(AppError::NotConnected)?;
         let target =
             client.stream_target(item_id, source, plan.mode, info.play_session_id.as_deref())?;
 
         Ok(PreparedPlayback {
-            request: rustflix_domain::PlaybackRequest {
+            request: PlaybackRequest {
                 item_id: item_id.clone(),
                 title: item.name.clone(),
-                source: rustflix_domain::PlaybackSource::Remote {
+                source: PlaybackSource::Remote {
                     item_id: item_id.clone(),
                     media_source_id: plan.media_source_id.clone(),
                     url: target.url,
@@ -586,7 +575,7 @@ impl AppCore {
                 mode: plan.mode,
                 start_position_ticks: start_position,
                 duration_ticks: item.run_time_ticks,
-                tracks: rustflix_domain::TrackSelection {
+                tracks: TrackSelection {
                     audio_index: source.default_audio_index(),
                     subtitle_index: source.default_subtitle_index(),
                 },
@@ -625,17 +614,11 @@ impl AppCore {
             item.run_time_ticks,
             item.resume_position_ticks,
         );
-        let mut guard = self.inner.playback.lock().await;
-        let controller = guard.as_mut().ok_or(AppError::NoPlaybackEngine)?;
-        controller.play(request).await?;
-        Ok(())
+        self.play(request).await
     }
 
     pub async fn start_playback(&self, prepared: PreparedPlayback) -> Result<(), AppError> {
-        let mut guard = self.inner.playback.lock().await;
-        let controller = guard.as_mut().ok_or(AppError::NoPlaybackEngine)?;
-        controller.play(prepared.request).await?;
-        Ok(())
+        self.play(prepared.request).await
     }
 
     pub async fn pause_playback(&self) -> Result<(), AppError> {
@@ -652,10 +635,7 @@ impl AppCore {
         Ok(())
     }
 
-    pub async fn seek_playback(
-        &self,
-        ticks: rustflix_domain::Ticks,
-    ) -> Result<rustflix_domain::Ticks, AppError> {
+    pub async fn seek_playback(&self, ticks: Ticks) -> Result<Ticks, AppError> {
         let mut guard = self.inner.playback.lock().await;
         let controller = guard.as_mut().ok_or(AppError::NoPlaybackEngine)?;
         Ok(controller.seek_to(ticks).await?)
@@ -681,6 +661,15 @@ impl AppCore {
         }
     }
 
+    /// Hands one request to the attached controller.
+    async fn play(&self, request: PlaybackRequest) -> Result<(), AppError> {
+        let mut guard = self.inner.playback.lock().await;
+        let controller = guard.as_mut().ok_or(AppError::NoPlaybackEngine)?;
+        controller.play(request).await?;
+        Ok(())
+    }
+
+    /// Writes items through to the metadata cache for offline and instant first paint.
     pub(crate) async fn cache_items(&self, items: &[MediaItem]) {
         if items.is_empty() {
             return;
@@ -691,7 +680,18 @@ impl AppCore {
         let repo = self.inner.media.clone();
         let items = items.to_vec();
         let now = now_unix();
-        let _ = tokio::task::spawn_blocking(move || repo.put_many(profile.id, &items, now)).await;
+        write_through_cache(move || repo.put_many(profile.id, &items, now)).await;
+    }
+
+    /// Writes the library list through to SQLite so the sidebar can paint before the network.
+    async fn persist_libraries(&self, records: &[LibraryRecord]) {
+        let Some(profile) = self.active_profile() else {
+            return;
+        };
+        let repo = self.inner.libraries.clone();
+        let records = records.to_vec();
+        let now = now_unix();
+        write_through_cache(move || repo.replace_for_server(profile.id, &records, now)).await;
     }
 
     /// Reads a typed setting; `None` when it was never written.
@@ -706,6 +706,68 @@ impl AppCore {
     pub fn set_setting<T: serde::Serialize>(&self, key: &str, value: &T) -> Result<(), AppError> {
         Ok(self.inner.settings.set(key, value)?)
     }
+}
+
+/// Public system info of a server, after a successful ping.
+async fn health_check(client: &FerrofinClient) -> Result<ServerInfo, AppError> {
+    Ok(client.health().await?.info)
+}
+
+/// Item-type restriction in the form the API expects (`IncludeItemTypes`).
+fn type_filter(kinds: &[MediaKind]) -> Vec<String> {
+    kinds.iter().map(|kind| kind.as_str().to_owned()).collect()
+}
+
+/// One page of `parent`'s children, name-sorted unless the caller asked otherwise.
+fn paged_children_query(
+    parent: &str,
+    kind: Option<MediaKind>,
+    sort: Option<(&str, SortOrder)>,
+    start_index: u32,
+) -> ItemsQuery {
+    let (field, order) = sort.unwrap_or((SORT_BY_NAME, SortOrder::Ascending));
+    let query = ItemsQuery::in_parent(ItemId::new(parent))
+        .page(start_index, PAGE_SIZE)
+        .with_sort(field, order);
+    match kind {
+        Some(kind) => query.of_types(type_filter(&[kind])),
+        None => query,
+    }
+}
+
+/// Children of `parent` in server order: seasons of a series, episodes of a season.
+fn index_ordered_query(parent: &ItemId, kind: MediaKind) -> ItemsQuery {
+    ItemsQuery::in_parent(parent.clone())
+        .of_types(type_filter(&[kind]))
+        .with_sort(SORT_BY_INDEX, SortOrder::Ascending)
+}
+
+/// The failure to report when no offered rendition matches what the engine can decode.
+fn no_compatible_source(info: &PlaybackInfo, item_id: &ItemId) -> AppError {
+    AppError::Playback(PlaybackError::NoCompatibleSource {
+        source_id: info
+            .primary_source()
+            .map(|source| source.id.clone())
+            .unwrap_or_else(|| item_id.to_string()),
+    })
+}
+
+fn library_record(item: MediaItem) -> LibraryRecord {
+    LibraryRecord {
+        id: LibraryId::new(item.id.as_str()),
+        name: item.name,
+        collection_type: item.collection_type,
+        image_tag: item.primary_image_tag,
+    }
+}
+
+/// Runs a synchronous store write off the async executor.
+///
+/// A cache write that fails must never fail a screen that already has its data, so the outcome -
+/// including a panicking writer, which surfaces as a `JoinError` - is deliberately dropped: the
+/// cache is an optimisation, not a source of truth.
+async fn write_through_cache<T: Send + 'static>(write: impl FnOnce() -> T + Send + 'static) {
+    let _ = tokio::task::spawn_blocking(write).await;
 }
 
 fn device_id(settings: &SettingsRepo) -> Result<String, AppError> {
@@ -725,6 +787,7 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "RustFlix device".to_owned())
 }
 
+/// Seconds since the Unix epoch, or `0` when the system clock predates it.
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
