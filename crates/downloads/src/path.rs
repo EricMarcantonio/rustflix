@@ -58,11 +58,6 @@ pub fn sanitize_file_name(raw: &str) -> String {
             previous_was_space = false;
             continue;
         }
-        if ch == '\u{7f}' {
-            cleaned.push('_');
-            previous_was_space = false;
-            continue;
-        }
         if ch.is_whitespace() {
             if !previous_was_space {
                 cleaned.push(' ');

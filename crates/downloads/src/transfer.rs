@@ -9,11 +9,20 @@
 //!   equal to the previously declared length; everything else truncates and restarts at 0;
 //! * promotion is a single `rename` after the length validates;
 //! * the only paths written are the caller-provided `.part` path and its final name;
+//! * the `.part` file is flushed **and** synced on every path — before an error is returned, and
+//!   before the `rename` — so its length always equals the bytes that arrived (the resume anchor)
+//!   and a promotion can never publish a file whose data is still buffered;
 //! * cancellation is honoured between chunks, applies a [`CancelBehaviour`] to the `.part` file
 //!   and always reports [`DownloadError::Cancelled`];
 //! * nothing here logs, formats or returns the bearer token, and URLs in errors are redacted.
+//!
+//! One transfer is described by three objects: the [`DownloadRequest`] (peer + credentials), the
+//! [`TransferTarget`] (where the bytes land) and a [`Transfer`] that binds them to a client and a
+//! cancellation token. [`transfer`] is the short form for the default "cancel deletes the
+//! `.part` file" policy.
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -117,225 +126,424 @@ pub enum TransferEvent {
     Promoted { file_path: PathBuf, bytes: u64 },
 }
 
-/// Transfers `request` into `part_path` and promotes it to `final_path`.
+/// Where a transfer writes, and whether it may continue an earlier attempt.
+#[derive(Clone, Copy, Debug)]
+pub struct TransferTarget<'a> {
+    /// File the body streams into; deleted or kept on cancellation per [`CancelBehaviour`].
+    pub part_path: &'a Path,
+    /// Name the validated `.part` file is renamed to.
+    pub final_path: &'a Path,
+    /// Whether an existing `.part` file may be continued.
+    pub resume: ResumePolicy,
+}
+
+impl<'a> TransferTarget<'a> {
+    /// Target that continues an existing `.part` file whenever the server allows it.
+    pub fn new(part_path: &'a Path, final_path: &'a Path) -> Self {
+        Self {
+            part_path,
+            final_path,
+            resume: ResumePolicy::ResumeIfPossible,
+        }
+    }
+
+    /// Overrides the [`ResumePolicy`] for this transfer.
+    pub fn resuming(mut self, resume: ResumePolicy) -> Self {
+        self.resume = resume;
+        self
+    }
+}
+
+/// One configured transfer: peer, request, destination and cancellation policy.
 ///
-/// Cancellation deletes the `.part` file, which is what "cancel" means in the queue. Use
-/// [`transfer_with_cancel_behaviour`] with [`CancelBehaviour::KeepPart`] to pause instead.
-pub async fn transfer(
-    client: &Client,
-    request: &DownloadRequest,
-    part_path: &Path,
-    final_path: &Path,
-    resume: ResumePolicy,
-    on_event: impl FnMut(TransferEvent) + Send,
-    cancel: &CancelToken,
-) -> Result<TransferOutcome, DownloadError> {
-    transfer_with_cancel_behaviour(
-        client,
-        request,
-        part_path,
-        final_path,
-        resume,
-        CancelBehaviour::DeletePart,
-        on_event,
-        cancel,
-    )
-    .await
-}
-
-/// Same as [`transfer`] with an explicit [`CancelBehaviour`].
-#[allow(clippy::too_many_arguments)] // mirrors the transfer contract; grouping adds noise
-pub async fn transfer_with_cancel_behaviour(
-    client: &Client,
-    request: &DownloadRequest,
-    part_path: &Path,
-    final_path: &Path,
-    resume: ResumePolicy,
+/// Nothing runs until [`Transfer::run`] is awaited, so the configuration can be built up in
+/// named steps instead of a long positional argument list.
+pub struct Transfer<'a> {
+    client: &'a Client,
+    request: &'a DownloadRequest,
+    target: TransferTarget<'a>,
     cancel_behaviour: CancelBehaviour,
-    mut on_event: impl FnMut(TransferEvent) + Send,
-    cancel: &CancelToken,
-) -> Result<TransferOutcome, DownloadError> {
-    let redacted_url = redact::url(&request.url);
+    cancel: &'a CancelToken,
+    redacted_url: String,
+}
 
-    if let Some(parent) = part_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| DownloadError::io(parent, error))?;
+impl<'a> Transfer<'a> {
+    /// Binds a request and its destination to a client and a cancellation token.
+    ///
+    /// The default cancellation policy is [`CancelBehaviour::DeletePart`], which is what
+    /// "cancel" means in the queue; use [`Self::with_cancel_behaviour`] to pause instead.
+    pub fn new(
+        client: &'a Client,
+        request: &'a DownloadRequest,
+        target: TransferTarget<'a>,
+        cancel: &'a CancelToken,
+    ) -> Self {
+        Self {
+            client,
+            request,
+            target,
+            cancel_behaviour: CancelBehaviour::DeletePart,
+            cancel,
+            redacted_url: redact::url(&request.url),
         }
     }
 
-    if cancel.is_cancelled() {
-        return Err(abort(part_path, cancel_behaviour).await);
+    /// Chooses what happens to the `.part` file when cancellation is observed.
+    pub fn with_cancel_behaviour(mut self, behaviour: CancelBehaviour) -> Self {
+        self.cancel_behaviour = behaviour;
+        self
     }
 
-    let existing = part_length(part_path).await;
-    let mut offset = if resume == ResumePolicy::ResumeIfPossible {
-        existing
-    } else {
-        0
-    };
-    let mut declared_total = request.expected_total_bytes;
-    let mut response: Option<Response> = None;
-
-    if offset > 0 {
-        let attempt = send(client, request, &redacted_url, Some(offset)).await?;
-        match classify_resume(&attempt, offset, declared_total, &redacted_url)? {
-            ResumeOutcome::Accepted { total } => {
-                declared_total = Some(total);
-                response = Some(attempt);
-            }
-            // A `200` means the server ignored the range: keep the body and rewrite from zero.
-            ResumeOutcome::Ignored { total } => {
-                declared_total = declared_total.or(total);
-                offset = 0;
-                response = Some(attempt);
-            }
-            // `416`, malformed or mismatched `Content-Range`: drop the body, ask again.
-            ResumeOutcome::Rejected => offset = 0,
-        }
-    }
-
-    let response = match response {
-        Some(response) => response,
-        None => {
-            let fresh = send(client, request, &redacted_url, None).await?;
-            let status = fresh.status();
-            if !status.is_success() {
-                return Err(DownloadError::http_status(status.as_u16(), redacted_url));
-            }
-            declared_total = declared_total.or_else(|| content_length(&fresh));
-            fresh
-        }
-    };
-
-    on_event(TransferEvent::Started {
-        resuming_from: offset,
-    });
-
-    // `File::create` truncates, `append` never rewinds: the two cases never mix.
-    let mut file = open_for(part_path, offset).await?;
-    let mut response = response;
-
-    let context = StreamContext {
-        part_path,
-        redacted_url: &redacted_url,
-        total: declared_total,
-        offset,
-    };
-    let written = match stream_body(&mut response, &mut file, &context, &mut on_event, cancel).await
+    /// Streams the body into `target.part_path`, validates the length and promotes the file.
+    ///
+    /// The body result never short-circuits the finalise step: the `.part` file is flushed and
+    /// synced exactly once after the loop, on success and on failure alike, and only then is the
+    /// body error propagated. A finalise failure is itself an error — a `.part` the OS may not
+    /// hold is never reported as a success.
+    ///
+    /// Every failure except [`DownloadError::Cancelled`] keeps the `.part` file for a later
+    /// resume; cancellation applies the [`CancelBehaviour`].
+    pub async fn run<F>(self, mut on_event: F) -> Result<TransferOutcome, DownloadError>
+    where
+        F: FnMut(TransferEvent) + Send,
     {
-        Ok(written) => written,
-        Err(error) => return Err(abort_on_error(part_path, cancel_behaviour, error).await),
-    };
-    let _ = written;
+        self.ensure_parent_dir().await?;
 
-    file.flush()
-        .await
-        .map_err(|error| DownloadError::io(part_path, error))?;
-    drop(file);
+        if self.cancel.is_cancelled() {
+            return Err(self.abort().await);
+        }
 
-    let actual = part_length(part_path).await;
-    on_event(TransferEvent::Validating);
+        let inbound = self.open_inbound().await?;
+        on_event(TransferEvent::Started {
+            resuming_from: inbound.offset,
+        });
 
-    if let Some(expected) = context.total.or(declared_total) {
-        if actual != expected {
-            // Keep the `.part` file: a retry can resume it (ADR-0004).
-            return Err(DownloadError::SizeMismatch { expected, actual });
+        // `File::create` truncates, `append` never rewinds: the two cases never mix.
+        let mut file = open_for(self.target.part_path, inbound.offset).await?;
+        let context = StreamContext {
+            part_path: self.target.part_path,
+            total: inbound.total,
+            offset: inbound.offset,
+        };
+        let mut response = inbound.response;
+
+        // The body result must never `?` past the finalise step below: `tokio::fs::File` copies
+        // every write into an internal buffer and returns `Ready` as soon as the blocking task is
+        // spawned, so bytes can still be in flight when a write "completes". Dropping the file on
+        // the error path loses them and leaves a `.part` that is shorter than the bytes that
+        // arrived — and the `.part` length is the resume anchor (ADR-0004). Finalise exactly once,
+        // on success and on failure alike, before any outcome is reported.
+        let body_result = self
+            .stream_body(&mut response, &mut file, &context, &mut on_event)
+            .await;
+        let finalised = finalise(&mut file, self.target.part_path).await;
+        drop(file);
+
+        match (body_result, finalised) {
+            (Ok(()), Ok(())) => self.promote(context.total, &mut on_event).await,
+            // A failed flush is a failed download: never report success for a `.part` that the
+            // OS may not hold.
+            (Ok(()), Err(error)) => Err(error),
+            (Err(error), Ok(())) => Err(self.abort_on_error(error).await),
+            (Err(error), Err(finalise_error)) => {
+                // The body error is the cause the caller needs; the failed finalise is recorded
+                // rather than swallowed, and the `.part` file is kept for a resume either way.
+                tracing::warn!(
+                    path = %self.target.part_path.display(),
+                    %finalise_error,
+                    "could not finalise the partial download after a failed transfer"
+                );
+                Err(self.abort_on_error(error).await)
+            }
         }
     }
 
-    tokio::fs::rename(part_path, final_path)
-        .await
-        .map_err(|error| DownloadError::io(part_path, error))?;
-
-    on_event(TransferEvent::Promoted {
-        file_path: final_path.to_path_buf(),
-        bytes: actual,
-    });
-
-    Ok(TransferOutcome {
-        file_path: final_path.to_path_buf(),
-        bytes_written: actual,
-    })
-}
-
-/// Everything the streaming loop needs to know about where it writes.
-struct StreamContext<'a> {
-    part_path: &'a Path,
-    redacted_url: &'a str,
-    total: Option<u64>,
-    offset: u64,
-}
-
-/// Streams the body into `file`, returning the number of bytes written in this run.
-async fn stream_body(
-    response: &mut Response,
-    file: &mut File,
-    context: &StreamContext<'_>,
-    on_event: &mut (impl FnMut(TransferEvent) + Send),
-    cancel: &CancelToken,
-) -> Result<u64, DownloadError> {
-    let mut meter = SpeedMeter::default();
-    let mut throttle = ProgressThrottle::default();
-    let mut written: u64 = 0;
-
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(DownloadError::Cancelled),
-            chunk = response.chunk() => chunk.map_err(|source| DownloadError::Http {
-                url: context.redacted_url.to_owned(),
-                source,
-            })?,
+    /// Creates the directory that holds the `.part` file when it does not exist yet.
+    async fn ensure_parent_dir(&self) -> Result<(), DownloadError> {
+        let Some(parent) = self.target.part_path.parent() else {
+            return Ok(());
         };
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| DownloadError::io(parent, error))
+    }
 
-        let Some(chunk) = chunk else { break };
-        if chunk.is_empty() {
-            continue;
+    /// Opens the body, resuming from the local `.part` length when the server agrees to it.
+    async fn open_inbound(&self) -> Result<Inbound, DownloadError> {
+        let resume_from = match self.target.resume {
+            ResumePolicy::ResumeIfPossible => part_length(self.target.part_path).await,
+            ResumePolicy::Restart => 0,
+        };
+        if resume_from == 0 {
+            return self.request_fresh().await;
         }
 
-        written += chunk.len() as u64;
+        let attempt = self.send(Some(resume_from)).await?;
+        match self.classify_resume(&attempt, resume_from)? {
+            ResumeOutcome::Accepted { total } => Ok(Inbound {
+                response: attempt,
+                offset: resume_from,
+                total: Some(total),
+            }),
+            // A `200` means the server ignored the range: keep the body and rewrite from zero.
+            ResumeOutcome::Ignored { total } => Ok(Inbound {
+                response: attempt,
+                offset: 0,
+                total: self.request.expected_total_bytes.or(total),
+            }),
+            // `416`, malformed or mismatched `Content-Range`: drop the body, ask again.
+            ResumeOutcome::Rejected => self.request_fresh().await,
+        }
+    }
+
+    /// Requests the whole file, without a `Range` header.
+    async fn request_fresh(&self) -> Result<Inbound, DownloadError> {
+        let response = self.send(None).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(DownloadError::http_status(
+                status.as_u16(),
+                self.redacted_url.clone(),
+            ));
+        }
+        let total = self
+            .request
+            .expected_total_bytes
+            .or_else(|| content_length(&response));
+        Ok(Inbound {
+            response,
+            offset: 0,
+            total,
+        })
+    }
+
+    /// Streams the body into `file`, reporting throttled progress as it goes.
+    async fn stream_body<F>(
+        &self,
+        response: &mut Response,
+        file: &mut File,
+        context: &StreamContext<'_>,
+        on_event: &mut F,
+    ) -> Result<(), DownloadError>
+    where
+        F: FnMut(TransferEvent) + Send,
+    {
+        let mut meter = SpeedMeter::default();
+        let mut throttle = ProgressThrottle::default();
+        let mut written: u64 = 0;
+
+        while let Some(chunk) = self.next_chunk(response).await? {
+            let chunk = chunk.as_ref();
+            if chunk.is_empty() {
+                continue;
+            }
+
+            written += chunk.len() as u64;
+            let downloaded = context.offset + written;
+            if let Some(total) = context.total {
+                if downloaded > total {
+                    return Err(DownloadError::TooLarge {
+                        expected: total,
+                        actual: downloaded,
+                    });
+                }
+            }
+
+            file.write_all(chunk)
+                .await
+                .map_err(|error| DownloadError::io(context.part_path, error))?;
+
+            let now = Instant::now();
+            if throttle.should_emit(now) {
+                on_event(TransferEvent::Progress(meter.progress(
+                    now,
+                    downloaded,
+                    context.total,
+                )));
+            }
+        }
+
         let downloaded = context.offset + written;
         if let Some(total) = context.total {
-            if downloaded > total {
-                return Err(DownloadError::TooLarge {
+            if downloaded != total {
+                return Err(DownloadError::SizeMismatch {
                     expected: total,
                     actual: downloaded,
                 });
             }
         }
+        on_event(TransferEvent::Progress(meter.progress(
+            Instant::now(),
+            downloaded,
+            context.total,
+        )));
 
-        file.write_all(&chunk)
+        Ok(())
+    }
+
+    /// Waits for the next body chunk, or `None` once the body ended.
+    ///
+    /// Cancellation wins over an already-available chunk (`biased`), so a paused download stops
+    /// between chunks instead of after the next one.
+    async fn next_chunk(
+        &self,
+        response: &mut Response,
+    ) -> Result<Option<impl AsRef<[u8]>>, DownloadError> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(DownloadError::Cancelled),
+            chunk = response.chunk() => chunk.map_err(|source| DownloadError::Http {
+                url: self.redacted_url.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// Verifies the on-disk length and renames the `.part` file into place.
+    async fn promote<F>(
+        &self,
+        expected: Option<u64>,
+        on_event: &mut F,
+    ) -> Result<TransferOutcome, DownloadError>
+    where
+        F: FnMut(TransferEvent) + Send,
+    {
+        let actual = part_length(self.target.part_path).await;
+        on_event(TransferEvent::Validating);
+
+        if let Some(expected) = expected {
+            if actual != expected {
+                // Keep the `.part` file: a retry can resume it (ADR-0004).
+                return Err(DownloadError::SizeMismatch { expected, actual });
+            }
+        }
+
+        tokio::fs::rename(self.target.part_path, self.target.final_path)
             .await
-            .map_err(|error| DownloadError::io(context.part_path, error))?;
+            .map_err(|error| DownloadError::io(self.target.part_path, error))?;
 
-        let now = Instant::now();
-        if throttle.should_emit(now) {
-            on_event(TransferEvent::Progress(meter.progress(
-                now,
-                downloaded,
-                context.total,
-            )));
+        on_event(TransferEvent::Promoted {
+            file_path: self.target.final_path.to_path_buf(),
+            bytes: actual,
+        });
+
+        Ok(TransferOutcome {
+            file_path: self.target.final_path.to_path_buf(),
+            bytes_written: actual,
+        })
+    }
+
+    /// Sends the request, optionally asking for everything from `range_from` onwards.
+    async fn send(&self, range_from: Option<u64>) -> Result<Response, DownloadError> {
+        let mut builder = self.client.get(self.request.url.clone());
+        for (name, value) in &self.request.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        if let Some(token) = self.request.bearer_token.as_deref() {
+            builder = builder.bearer_auth(token);
+        }
+        if let Some(offset) = range_from {
+            builder = builder.header(RANGE, format!("bytes={offset}-"));
+        }
+        builder.send().await.map_err(|source| DownloadError::Http {
+            url: self.redacted_url.clone(),
+            source,
+        })
+    }
+
+    /// Decides whether a response to a `Range` request may be appended to the `.part` file.
+    fn classify_resume(
+        &self,
+        response: &Response,
+        offset: u64,
+    ) -> Result<ResumeOutcome, DownloadError> {
+        match response.status() {
+            StatusCode::PARTIAL_CONTENT => {
+                let Some(range) = content_range(response) else {
+                    return Ok(ResumeOutcome::Rejected);
+                };
+                let start_matches = range.start == offset;
+                let expected = self.request.expected_total_bytes;
+                let total_matches = expected.is_none_or(|expected| expected == range.total);
+                if start_matches && total_matches {
+                    Ok(ResumeOutcome::Accepted { total: range.total })
+                } else {
+                    Ok(ResumeOutcome::Rejected)
+                }
+            }
+            StatusCode::OK => Ok(ResumeOutcome::Ignored {
+                total: content_length(response),
+            }),
+            StatusCode::RANGE_NOT_SATISFIABLE => Ok(ResumeOutcome::Rejected),
+            // Real failures are reported, never silently restarted.
+            status if status.is_success() => Ok(ResumeOutcome::Rejected),
+            status => Err(DownloadError::http_status(
+                status.as_u16(),
+                self.redacted_url.clone(),
+            )),
         }
     }
 
-    let downloaded = context.offset + written;
-    if let Some(total) = context.total {
-        if downloaded != total {
-            return Err(DownloadError::SizeMismatch {
-                expected: total,
-                actual: downloaded,
-            });
+    /// Applies the cancel policy and returns the error to propagate.
+    async fn abort(&self) -> DownloadError {
+        if self.cancel_behaviour == CancelBehaviour::DeletePart {
+            match tokio::fs::remove_file(self.target.part_path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(
+                        path = %self.target.part_path.display(),
+                        %error,
+                        "could not delete the partial download after cancellation"
+                    );
+                }
+            }
+        }
+        DownloadError::Cancelled
+    }
+
+    /// Cancellation is the only error that touches the `.part` file: everything else keeps it for
+    /// a later resume.
+    async fn abort_on_error(&self, error: DownloadError) -> DownloadError {
+        if matches!(error, DownloadError::Cancelled) {
+            self.abort().await
+        } else {
+            error
         }
     }
-    on_event(TransferEvent::Progress(meter.progress(
-        Instant::now(),
-        downloaded,
-        context.total,
-    )));
+}
 
-    Ok(written)
+/// Transfers `request` into `target.part_path` and promotes it to `target.final_path`.
+///
+/// Cancellation deletes the `.part` file, which is what "cancel" means in the queue. Build a
+/// [`Transfer`] with [`CancelBehaviour::KeepPart`] to pause instead.
+pub async fn transfer(
+    client: &Client,
+    request: &DownloadRequest,
+    target: TransferTarget<'_>,
+    cancel: &CancelToken,
+    on_event: impl FnMut(TransferEvent) + Send,
+) -> Result<TransferOutcome, DownloadError> {
+    Transfer::new(client, request, target, cancel)
+        .run(on_event)
+        .await
+}
+
+/// A response that is about to be streamed, plus the offset and total it settled on.
+struct Inbound {
+    response: Response,
+    offset: u64,
+    total: Option<u64>,
+}
+
+/// Everything the streaming loop needs to know about where it writes.
+struct StreamContext<'a> {
+    part_path: &'a Path,
+    total: Option<u64>,
+    offset: u64,
 }
 
 /// Outcome of probing the server with a `Range` request.
@@ -346,38 +554,6 @@ enum ResumeOutcome {
     Ignored { total: Option<u64> },
     /// Anything else: discard the response and start from zero.
     Rejected,
-}
-
-fn classify_resume(
-    response: &Response,
-    offset: u64,
-    expected_total: Option<u64>,
-    redacted_url: &str,
-) -> Result<ResumeOutcome, DownloadError> {
-    match response.status() {
-        StatusCode::PARTIAL_CONTENT => {
-            let Some(range) = content_range(response) else {
-                return Ok(ResumeOutcome::Rejected);
-            };
-            let start_matches = range.start == offset;
-            let total_matches = expected_total.is_none_or(|expected| expected == range.total);
-            if start_matches && total_matches {
-                Ok(ResumeOutcome::Accepted { total: range.total })
-            } else {
-                Ok(ResumeOutcome::Rejected)
-            }
-        }
-        StatusCode::OK => Ok(ResumeOutcome::Ignored {
-            total: content_length(response),
-        }),
-        StatusCode::RANGE_NOT_SATISFIABLE => Ok(ResumeOutcome::Rejected),
-        // Real failures are reported, never silently restarted.
-        status if status.is_success() => Ok(ResumeOutcome::Rejected),
-        status => Err(DownloadError::http_status(
-            status.as_u16(),
-            redacted_url.to_owned(),
-        )),
-    }
 }
 
 /// A parsed `Content-Range: bytes <start>-<end>/<total>` header.
@@ -449,28 +625,6 @@ fn content_length(response: &Response) -> Option<u64> {
         .ok()
 }
 
-async fn send(
-    client: &Client,
-    request: &DownloadRequest,
-    redacted_url: &str,
-    range_from: Option<u64>,
-) -> Result<Response, DownloadError> {
-    let mut builder = client.get(request.url.clone());
-    for (name, value) in &request.headers {
-        builder = builder.header(name.as_str(), value.as_str());
-    }
-    if let Some(token) = request.bearer_token.as_deref() {
-        builder = builder.bearer_auth(token);
-    }
-    if let Some(offset) = range_from {
-        builder = builder.header(RANGE, format!("bytes={offset}-"));
-    }
-    builder.send().await.map_err(|source| DownloadError::Http {
-        url: redacted_url.to_owned(),
-        source,
-    })
-}
-
 async fn part_length(part_path: &Path) -> u64 {
     tokio::fs::metadata(part_path)
         .await
@@ -492,36 +646,61 @@ async fn open_for(part_path: &Path, offset: u64) -> Result<File, DownloadError> 
     }
 }
 
-/// Applies the cancel policy and returns the error to propagate.
-async fn abort(part_path: &Path, behaviour: CancelBehaviour) -> DownloadError {
-    if behaviour == CancelBehaviour::DeletePart {
-        match tokio::fs::remove_file(part_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(
-                    path = %part_path.display(),
-                    %error,
-                    "could not delete the partial download after cancellation"
-                );
-            }
-        }
-    }
-    DownloadError::Cancelled
+/// Pushes every buffered byte of the `.part` file to the OS and then to stable storage.
+///
+/// `flush` is what waits for the blocking write a `tokio::fs::File` deferred; `sync_all` is what
+/// makes the length survive a crash in the window before the `rename`, so promotion can never
+/// publish a file whose data is still only in the page cache. Both run on every path — success,
+/// failure and cancellation — because the `.part` length is the resume anchor either way.
+///
+/// The parent directory is deliberately not synced: rename durability across a power cut is
+/// outside the MVP scope (ADR-0004).
+async fn finalise(file: &mut File, part_path: &Path) -> Result<(), DownloadError> {
+    file.flush()
+        .await
+        .map_err(|error| finalise_error(part_path, "flush", error))?;
+    file.sync_all()
+        .await
+        .map_err(|error| finalise_error(part_path, "sync", error))
 }
 
-/// Cancellation is the only error that touches the `.part` file: everything else keeps it for a
-/// later resume.
-async fn abort_on_error(
-    part_path: &Path,
-    behaviour: CancelBehaviour,
-    error: DownloadError,
-) -> DownloadError {
-    if matches!(error, DownloadError::Cancelled) {
-        abort(part_path, behaviour).await
-    } else {
-        error
+/// Names the failed finalise step while keeping the OS error reachable as the `source`.
+#[derive(Debug)]
+struct FinaliseError {
+    step: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for FinaliseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not finalise the partial download ({} failed): {}",
+            self.step, self.source
+        )
     }
+}
+
+impl std::error::Error for FinaliseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// A `.part` file that could not be finalised is an [`DownloadError::Io`] on that file: the
+/// download did not succeed, the bytes that did arrive stay on disk for a retry, and the message
+/// says which step failed. `DownloadError` itself is unchanged (public API frozen).
+fn finalise_error(part_path: &Path, step: &'static str, error: io::Error) -> DownloadError {
+    DownloadError::io(
+        part_path,
+        io::Error::new(
+            error.kind(),
+            FinaliseError {
+                step,
+                source: error,
+            },
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -589,6 +768,13 @@ mod tests {
             self.part_path().exists()
         }
 
+        /// Length of the `.part` file as the OS reports it, `0` when it does not exist.
+        fn part_len(&self) -> u64 {
+            std::fs::metadata(self.part_path())
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        }
+
         fn read_final(&self) -> Vec<u8> {
             std::fs::read(self.final_path()).expect("final file")
         }
@@ -602,11 +788,10 @@ mod tests {
         let outcome = transfer(
             &fixture.client,
             &fixture.request(Some(BODY.len() as u64)),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            closure,
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            closure,
         )
         .await
         .expect("transfer succeeds");
@@ -659,11 +844,10 @@ mod tests {
         let outcome = transfer(
             &fixture.client,
             &fixture.request(None),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            closure,
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            closure,
         )
         .await
         .expect("transfer succeeds");
@@ -691,11 +875,10 @@ mod tests {
         let outcome = transfer(
             &fixture.client,
             &fixture.request(Some(BODY.len() as u64)),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("resumed transfer succeeds");
@@ -721,11 +904,10 @@ mod tests {
         let outcome = transfer(
             &fixture.client,
             &fixture.request(Some(BODY.len() as u64)),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("restart succeeds");
@@ -749,11 +931,10 @@ mod tests {
         transfer(
             &fixture.client,
             &fixture.request(None),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("restart succeeds");
@@ -776,11 +957,10 @@ mod tests {
         transfer(
             &fixture.client,
             &fixture.request(Some(BODY.len() as u64)),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("restart succeeds");
@@ -797,11 +977,10 @@ mod tests {
         transfer(
             &fixture.client,
             &fixture.request(Some(BODY.len() as u64)),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("restart succeeds");
@@ -818,11 +997,10 @@ mod tests {
         transfer(
             &fixture.client,
             &fixture.request(None),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("restart succeeds");
@@ -843,11 +1021,10 @@ mod tests {
         transfer(
             &fixture.client,
             &fixture.request(None),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::Restart,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::Restart),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("restart succeeds");
@@ -865,11 +1042,10 @@ mod tests {
         let error = transfer(
             &fixture.client,
             &fixture.request(Some(4096)),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect_err("length mismatch must fail");
@@ -886,6 +1062,90 @@ mod tests {
             std::fs::read(fixture.part_path()).expect("part kept for retry"),
             BODY
         );
+        assert_eq!(
+            fixture.part_len(),
+            BODY.len() as u64,
+            "the kept .part length must be the resume offset"
+        );
+    }
+
+    /// Regression for the Linux CI failure on PR #2.
+    ///
+    /// `tokio::fs::File` copies writes into an internal buffer and only hands them to the OS from
+    /// a blocking task, so a `?` between the write loop and the flush drops bytes that already
+    /// counted towards the transfer. The `.part` is the resume anchor (ADR-0004): after a
+    /// `SizeMismatch` its length must equal the bytes received and its content must be exactly
+    /// what the server sent. Multi-chunk on purpose — a single write that happens to finish is
+    /// what hid this on macOS.
+    #[tokio::test]
+    async fn size_mismatch_leaves_every_received_byte_on_disk_for_resume() {
+        let body: Vec<u8> = (0..128 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let declared = body.len() as u64 + 1024 * 1024;
+        let fixture = Fixture::new(vec![MockResponse::ok(body.clone()).chunked(8 * 1024, 0)]).await;
+
+        let error = transfer(
+            &fixture.client,
+            &fixture.request(Some(declared)),
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
+            &CancelToken::new(),
+            |_event| {},
+        )
+        .await
+        .expect_err("an under-delivering body must fail");
+
+        assert!(matches!(
+            error,
+            DownloadError::SizeMismatch {
+                expected,
+                actual
+            } if expected == declared && actual == body.len() as u64
+        ));
+        assert!(!fixture.final_path().exists(), "must not promote");
+        assert_eq!(
+            fixture.part_len(),
+            body.len() as u64,
+            "every byte that arrived must be on disk when the error is returned"
+        );
+        assert_eq!(
+            std::fs::read(fixture.part_path()).expect("part kept for retry"),
+            body,
+            "the kept .part must be resumable from its own length"
+        );
+    }
+
+    /// The other error raised from inside the body loop: the chunk after the advertised length is
+    /// never written, and the bytes that were accepted are still on disk when the error returns.
+    #[tokio::test]
+    async fn too_large_keeps_the_accepted_bytes_and_never_exceeds_the_declared_length() {
+        // The 10 ms gap keeps the 4-byte writes in separate reads, so the chunk that crosses the
+        // advertised length is the second one (same technique as the cancellation tests).
+        let fixture = Fixture::new(vec![MockResponse::ok(BODY).chunked(4, 10)]).await;
+
+        let error = transfer(
+            &fixture.client,
+            &fixture.request(Some(5)),
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
+            &CancelToken::new(),
+            |_event| {},
+        )
+        .await
+        .expect_err("a body longer than the declared length must fail");
+
+        assert!(matches!(
+            error,
+            DownloadError::TooLarge {
+                expected: 5,
+                actual: 8
+            }
+        ));
+        assert!(!fixture.final_path().exists(), "must not promote");
+        assert_eq!(fixture.part_len(), 4, "only the accepted chunk is written");
+        assert_eq!(
+            std::fs::read(fixture.part_path()).expect("part kept for retry"),
+            &BODY[..4]
+        );
     }
 
     #[tokio::test]
@@ -895,11 +1155,10 @@ mod tests {
         let error = transfer(
             &fixture.client,
             &fixture.request(None),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect_err("403 must fail");
@@ -973,16 +1232,14 @@ mod tests {
         let part = fixture.part_path();
         let final_path = fixture.final_path();
         tokio::spawn(async move {
-            transfer_with_cancel_behaviour(
+            Transfer::new(
                 &client,
                 &request,
-                &part,
-                &final_path,
-                ResumePolicy::ResumeIfPossible,
-                behaviour,
-                |_event| {},
+                TransferTarget::new(&part, &final_path),
                 &cancel,
             )
+            .with_cancel_behaviour(behaviour)
+            .run(|_event| {})
             .await
         })
     }
@@ -1052,11 +1309,10 @@ mod tests {
         transfer(
             &fixture.client,
             &fixture.request(Some(BODY.len() as u64)),
-            &nested.join("payload.part"),
-            &nested.join("payload.mkv"),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&nested.join("payload.part"), &nested.join("payload.mkv"))
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("transfer creates the directory");
@@ -1076,11 +1332,10 @@ mod tests {
         let outcome = transfer(
             &fixture.client,
             &fixture.request(None),
-            &fixture.part_path(),
-            &fixture.final_path(),
-            ResumePolicy::ResumeIfPossible,
-            |_event| {},
+            TransferTarget::new(&fixture.part_path(), &fixture.final_path())
+                .resuming(ResumePolicy::ResumeIfPossible),
             &CancelToken::new(),
+            |_event| {},
         )
         .await
         .expect("transfer succeeds");

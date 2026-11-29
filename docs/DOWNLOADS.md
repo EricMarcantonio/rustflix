@@ -12,6 +12,13 @@ Behaviour here is normative for ADR-0004; the resume and promotion rules are not
 - Data is written to `<destination>/<uuid>.part` one received chunk at a time (never buffered
   whole; the writer holds at most ~64 KiB) and promoted with a single `rename` once the length
   validates. A pause or a crash therefore leaves every byte that already arrived on disk.
+- The `.part` file is flushed **and** synced exactly once after the body loop, before any outcome
+  is reported: on success it happens before the `rename` (so promotion cannot publish a file whose
+  data is still buffered), and on failure it happens before the error is returned (so the `.part`
+  length is exactly the number of bytes received and a retry resumes from the right offset). A
+  flush or sync failure is reported as a real failure — `DownloadError::Io` on the `.part` path
+  whose message says the partial download could not be finalised — never as a success. The parent
+  directory is not synced; rename durability across a power cut is outside MVP scope.
 - The final length is validated when the caller declared it (`expected_total_bytes`) **or** when
   the response advertised one (`Content-Length` on `200`, the total of `Content-Range` on `206`).
   A mismatch is `DownloadError::SizeMismatch` and nothing is promoted; the `.part` file is kept

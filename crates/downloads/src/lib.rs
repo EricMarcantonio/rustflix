@@ -6,8 +6,8 @@
 //!   startup [`DownloadManager::reconcile`];
 //! * [`DownloadStore`] — the persistence boundary `crates/storage` implements
 //!   ([`InMemoryStore`] for tests);
-//! * [`transfer`] — the streamed, resumable, atomically promoted transfer used by the queue
-//!   (usable on its own by tools and tests);
+//! * [`transfer()`] / [`Transfer`] — the streamed, resumable, atomically promoted transfer used by
+//!   the queue (usable on its own by tools and tests);
 //! * [`sanitize_file_name`] / [`destination_for`] — traversal-proof, client-generated paths;
 //! * [`free_space`] / [`disk_check`] — disk accounting.
 //!
@@ -42,6 +42,6 @@ pub use path::{
 pub use progress::{ProgressThrottle, SpeedMeter};
 pub use state::is_allowed;
 pub use transfer::{
-    transfer, transfer_with_cancel_behaviour, CancelBehaviour, DownloadRequest, TransferEvent,
-    TransferOutcome, CHUNK_SIZE,
+    transfer, CancelBehaviour, DownloadRequest, Transfer, TransferEvent, TransferOutcome,
+    TransferTarget, CHUNK_SIZE,
 };

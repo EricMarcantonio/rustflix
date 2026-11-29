@@ -7,7 +7,7 @@
 //!   [`BoxFuture`]s instead of using `async fn` in the trait: an `async fn` trait method is not
 //!   dyn-compatible as of Rust 1.99, and the manager must hold `Arc<dyn DownloadStore>` so the
 //!   queue is not generic over the database.
-//! * **One worker per running job, one scheduler pass at a time.** [`DownloadManager::pump`]
+//! * **One worker per running job, one scheduler pass at a time.** The scheduler pass (`pump`)
 //!   reserves a slot (increments the active counter, moves the job to `Downloading`) before it
 //!   spawns, so a second pass can never double-start the same job.
 //! * **Every state move goes through [`crate::state::transition`].** Illegal requests are
@@ -41,8 +41,7 @@ use crate::path;
 use crate::redact;
 use crate::state::transition;
 use crate::transfer::{
-    transfer_with_cancel_behaviour, CancelBehaviour, DownloadRequest, TransferEvent,
-    TransferOutcome,
+    CancelBehaviour, DownloadRequest, Transfer, TransferEvent, TransferOutcome, TransferTarget,
 };
 
 /// `last_error` value written when reconciliation finds a completed job whose file vanished.
@@ -345,6 +344,40 @@ impl DownloadManager {
         options: DownloadOptions,
         resolved: ResolvedSource,
     ) -> Result<JobId, DownloadError> {
+        let options = self.effective_options(options)?;
+        let job = DownloadJob::queued(
+            server_id,
+            item.id.clone(),
+            item.name.clone(),
+            item.kind,
+            options,
+            now_unix(),
+        );
+
+        if let Some(existing) = self.duplicate_of(&job) {
+            return Ok(existing);
+        }
+
+        self.insert_new_job(&job, item, resolved).await?;
+        self.inner
+            .emit(DownloadEvent::Queued {
+                job_id: job.id,
+                item_id: job.item_id.clone(),
+                item_name: job.item_name.clone(),
+            })
+            .await;
+        self.pump().await;
+        Ok(job.id)
+    }
+
+    /// Validates the caller's options against the manager defaults.
+    ///
+    /// Rejects a rendition outside MVP scope, inherits the default destination directory when
+    /// the caller left it empty, and clamps `max_concurrent` to at least 1.
+    fn effective_options(
+        &self,
+        options: DownloadOptions,
+    ) -> Result<DownloadOptions, DownloadError> {
         if let DownloadSource::Transcoded { profile_id } = &options.source {
             return Err(DownloadError::UnsupportedSource {
                 rendition: format!("transcode:{profile_id}"),
@@ -361,45 +394,30 @@ impl DownloadManager {
             ));
         }
         options.max_concurrent = options.max_concurrent.max(1);
+        Ok(options)
+    }
 
-        let job = DownloadJob::queued(
-            server_id,
-            item.id.clone(),
-            item.name.clone(),
-            item.kind,
-            options,
-            now_unix(),
+    /// Persists a new job and puts it at the end of the queue.
+    async fn insert_new_job(
+        &self,
+        job: &DownloadJob,
+        item: &MediaItem,
+        resolved: ResolvedSource,
+    ) -> Result<(), DownloadError> {
+        self.inner.store.upsert(job).await?;
+        let mut table = self.inner.table();
+        table.order.push(job.id);
+        table.entries.insert(
+            job.id,
+            JobEntry {
+                job: job.clone(),
+                metadata: Some(item.clone()),
+                source: Some(resolved),
+                control: None,
+                final_path: None,
+            },
         );
-
-        if let Some(existing) = self.duplicate_of(&job) {
-            return Ok(existing);
-        }
-
-        self.inner.store.upsert(&job).await?;
-        {
-            let mut table = self.inner.table();
-            table.order.push(job.id);
-            table.entries.insert(
-                job.id,
-                JobEntry {
-                    job: job.clone(),
-                    metadata: Some(item.clone()),
-                    source: Some(resolved),
-                    control: None,
-                    final_path: None,
-                },
-            );
-        }
-
-        self.inner
-            .emit(DownloadEvent::Queued {
-                job_id: job.id,
-                item_id: job.item_id.clone(),
-                item_name: job.item_name.clone(),
-            })
-            .await;
-        self.pump().await;
-        Ok(job.id)
+        Ok(())
     }
 
     /// Replaces the resolved target of a job (used after a restart, before resuming).
@@ -451,37 +469,13 @@ impl DownloadManager {
 
     /// Re-queues a paused job. The caller must have a resolved source (see [`Self::set_source`]).
     pub async fn resume(&self, id: JobId) -> Result<(), DownloadError> {
-        let (state, has_source) = {
-            let table = self.inner.table();
-            let entry = table
-                .entries
-                .get(&id)
-                .ok_or(DownloadError::UnknownJob { job_id: id })?;
-            (entry.job.state, entry.source.is_some())
-        };
-        match state {
-            DownloadState::Queued | DownloadState::Downloading => Ok(()),
-            DownloadState::Paused => {
-                if !has_source {
-                    return Err(DownloadError::configuration(
-                        "the download URL must be resolved again before resuming",
-                    ));
-                }
-                let job = self
-                    .inner
-                    .apply(id, DownloadState::Queued, |_job| {})?
-                    .ok_or(DownloadError::UnknownJob { job_id: id })?;
-                self.inner.persist(&job).await;
-                self.inner
-                    .emit(DownloadEvent::StateChanged {
-                        job_id: id,
-                        state: DownloadState::Queued,
-                    })
-                    .await;
-                self.pump().await;
-                Ok(())
-            }
-            other => Err(DownloadError::InvalidTransition {
+        match self.state_and_source(id)? {
+            (DownloadState::Queued | DownloadState::Downloading, _) => Ok(()),
+            (DownloadState::Paused, false) => Err(DownloadError::configuration(
+                "the download URL must be resolved again before resuming",
+            )),
+            (DownloadState::Paused, true) => self.requeue(id, |_job| {}).await,
+            (other, _) => Err(DownloadError::InvalidTransition {
                 from: other,
                 to: DownloadState::Queued,
             }),
@@ -528,14 +522,7 @@ impl DownloadManager {
 
     /// Re-queues a failed job.
     pub async fn retry(&self, id: JobId) -> Result<(), DownloadError> {
-        let (state, has_source) = {
-            let table = self.inner.table();
-            let entry = table
-                .entries
-                .get(&id)
-                .ok_or(DownloadError::UnknownJob { job_id: id })?;
-            (entry.job.state, entry.source.is_some())
-        };
+        let (state, has_source) = self.state_and_source(id)?;
         if state != DownloadState::Failed {
             return Err(DownloadError::InvalidTransition {
                 from: state,
@@ -547,21 +534,7 @@ impl DownloadManager {
                 "the download URL must be resolved again before retrying",
             ));
         }
-        let job = self
-            .inner
-            .apply(id, DownloadState::Queued, |job| {
-                job.last_error = None;
-            })?
-            .ok_or(DownloadError::UnknownJob { job_id: id })?;
-        self.inner.persist(&job).await;
-        self.inner
-            .emit(DownloadEvent::StateChanged {
-                job_id: id,
-                state: DownloadState::Queued,
-            })
-            .await;
-        self.pump().await;
-        Ok(())
+        self.requeue(id, |job| job.last_error = None).await
     }
 
     /// Drops the job from the queue.
@@ -625,38 +598,47 @@ impl DownloadManager {
     }
 
     /// Loads the persisted queue and applies the startup rules from `docs/DOWNLOADS.md`.
-    ///
-    /// 1. `Queued`/`Downloading` → `Paused`, with the `.part` size re-read into progress.
-    /// 2. `Completed` whose file is missing → `Failed(MissingFile)`.
-    /// 3. `*.part` files owned by no job → deleted (only names matching the job-id scheme).
     pub async fn reconcile(&self) -> Result<ReconcileReport, DownloadError> {
-        let mut report = ReconcileReport::default();
         let stored = self.inner.store.load_all().await?;
-        report.jobs_loaded = stored.len();
+        let mut report = ReconcileReport {
+            jobs_loaded: stored.len(),
+            ..ReconcileReport::default()
+        };
 
-        {
-            let mut table = self.inner.table();
-            for job in stored {
-                if table.entries.contains_key(&job.id) {
-                    continue;
-                }
-                table.order.push(job.id);
-                table.entries.insert(
-                    job.id,
-                    JobEntry {
-                        job,
-                        metadata: None,
-                        source: None,
-                        control: None,
-                        final_path: None,
-                    },
-                );
+        self.adopt_stored_jobs(stored);
+        report.repaused = self.repair_open_jobs().await?;
+        report.missing_files = self.repair_completed_jobs().await?;
+        report.orphans_deleted = self.delete_orphan_parts().await;
+
+        Ok(report)
+    }
+
+    /// Puts every persisted row the queue does not know about into the job table.
+    fn adopt_stored_jobs(&self, stored: Vec<DownloadJob>) {
+        let mut table = self.inner.table();
+        for job in stored {
+            if table.entries.contains_key(&job.id) {
+                continue;
             }
+            table.order.push(job.id);
+            table.entries.insert(
+                job.id,
+                JobEntry {
+                    job,
+                    metadata: None,
+                    source: None,
+                    control: None,
+                    final_path: None,
+                },
+            );
         }
+    }
 
-        let open: Vec<DownloadJob> =
-            self.jobs_in_states(&[DownloadState::Queued, DownloadState::Downloading]);
-        for job in open {
+    /// Demotes `Queued`/`Downloading` rows to `Paused`, re-reading each `.part` size into
+    /// progress, and returns how many rows were repaired.
+    async fn repair_open_jobs(&self) -> Result<usize, DownloadError> {
+        let mut repaired = 0;
+        for job in self.jobs_in_states(&[DownloadState::Queued, DownloadState::Downloading]) {
             let part = path::part_path(&job.options.destination_dir, job.id);
             let size = tokio::fs::metadata(&part).await.map(|meta| meta.len()).ok();
             let Some(updated) = self.inner.apply(job.id, DownloadState::Paused, |job| {
@@ -673,63 +655,82 @@ impl DownloadManager {
                     state: DownloadState::Paused,
                 })
                 .await;
-            report.repaused += usize::from(job.state != DownloadState::Paused);
+            repaired += 1;
         }
+        Ok(repaired)
+    }
 
-        let completed = self.jobs_in_states(&[DownloadState::Completed]);
-        for job in completed {
+    /// Remembers the file of every `Completed` row that still has one, and demotes the rows whose
+    /// file vanished to `Failed(MissingFile)`. Returns how many rows were demoted.
+    async fn repair_completed_jobs(&self) -> Result<usize, DownloadError> {
+        let mut demoted = 0;
+        for job in self.jobs_in_states(&[DownloadState::Completed]) {
             match self.find_completed_file(job.id).await {
-                Some(file) => {
-                    let mut table = self.inner.table();
-                    if let Some(entry) = table.entries.get_mut(&job.id) {
-                        entry.final_path = Some(file);
+                Some(file) => self.remember_final_path(job.id, file),
+                None => {
+                    if self.record_missing_file(job.id).await? {
+                        demoted += 1;
                     }
                 }
-                None => {
-                    let Some(updated) = self.inner.apply(job.id, DownloadState::Failed, |job| {
-                        job.last_error = Some(MISSING_FILE_REASON.to_owned());
-                        job.partial_path = None;
-                        job.progress.downloaded_bytes = 0;
-                    })?
-                    else {
-                        continue;
-                    };
-                    self.inner.persist(&updated).await;
-                    self.inner
-                        .emit(DownloadEvent::StateChanged {
-                            job_id: job.id,
-                            state: DownloadState::Failed,
-                        })
-                        .await;
-                    self.inner
-                        .emit(DownloadEvent::Failed {
-                            job_id: job.id,
-                            reason: MISSING_FILE_REASON.to_owned(),
-                            retryable: false,
-                        })
-                        .await;
-                    report.missing_files += 1;
-                }
             }
         }
+        Ok(demoted)
+    }
 
-        let (dirs, known) = {
-            let table = self.inner.table();
-            let mut dirs = BTreeSet::new();
-            if !self.inner.defaults.destination_dir.as_os_str().is_empty() {
-                dirs.insert(self.inner.defaults.destination_dir.clone());
-            }
-            for entry in table.entries.values() {
-                dirs.insert(entry.job.options.destination_dir.clone());
-            }
-            let known: HashSet<JobId> = table.entries.keys().copied().collect();
-            (dirs, known)
+    fn remember_final_path(&self, id: JobId, file: PathBuf) {
+        self.inner.remember_final_path(id, file);
+    }
+
+    /// Demotes one completed job whose file vanished and announces the failure once.
+    /// Returns `false` when the job was removed while reconciliation was running.
+    async fn record_missing_file(&self, id: JobId) -> Result<bool, DownloadError> {
+        let Some(updated) = self.inner.apply(id, DownloadState::Failed, |job| {
+            job.last_error = Some(MISSING_FILE_REASON.to_owned());
+            job.partial_path = None;
+            job.progress.downloaded_bytes = 0;
+        })?
+        else {
+            return Ok(false);
         };
-        for dir in dirs {
-            report.orphans_deleted += delete_orphan_parts(&dir, &known).await;
-        }
+        self.inner.persist(&updated).await;
+        self.inner
+            .emit(DownloadEvent::StateChanged {
+                job_id: id,
+                state: DownloadState::Failed,
+            })
+            .await;
+        self.inner
+            .emit(DownloadEvent::Failed {
+                job_id: id,
+                reason: MISSING_FILE_REASON.to_owned(),
+                retryable: false,
+            })
+            .await;
+        Ok(true)
+    }
 
-        Ok(report)
+    /// Deletes `*.part` files that belong to no known job, in every directory the queue uses.
+    async fn delete_orphan_parts(&self) -> usize {
+        let (dirs, known) = self.orphan_scan_scope();
+        let mut deleted = 0;
+        for dir in dirs {
+            deleted += delete_orphan_parts(&dir, &known).await;
+        }
+        deleted
+    }
+
+    /// Directories a `.part` file can live in, plus the job ids allowed to own one.
+    fn orphan_scan_scope(&self) -> (BTreeSet<PathBuf>, HashSet<JobId>) {
+        let table = self.inner.table();
+        let mut dirs = BTreeSet::new();
+        if !self.inner.defaults.destination_dir.as_os_str().is_empty() {
+            dirs.insert(self.inner.defaults.destination_dir.clone());
+        }
+        for entry in table.entries.values() {
+            dirs.insert(entry.job.options.destination_dir.clone());
+        }
+        let known: HashSet<JobId> = table.entries.keys().copied().collect();
+        (dirs, known)
     }
 
     /// Cancels every running transfer (`Paused` semantics: the `.part` file is kept) and waits
@@ -763,6 +764,36 @@ impl DownloadManager {
             .values()
             .find(|entry| blocks_duplicates(entry.job.state) && entry.job.dedupe_key() == key)
             .map(|entry| entry.job.id)
+    }
+
+    /// Current state of `id`, plus whether a resolved source is available for it.
+    fn state_and_source(&self, id: JobId) -> Result<(DownloadState, bool), DownloadError> {
+        let table = self.inner.table();
+        let entry = table
+            .entries
+            .get(&id)
+            .ok_or(DownloadError::UnknownJob { job_id: id })?;
+        Ok((entry.job.state, entry.source.is_some()))
+    }
+
+    /// Moves a validated job back to `Queued`, persists it, announces it and pumps the queue.
+    async fn requeue<F>(&self, id: JobId, change: F) -> Result<(), DownloadError>
+    where
+        F: FnOnce(&mut DownloadJob),
+    {
+        let job = self
+            .inner
+            .apply(id, DownloadState::Queued, change)?
+            .ok_or(DownloadError::UnknownJob { job_id: id })?;
+        self.inner.persist(&job).await;
+        self.inner
+            .emit(DownloadEvent::StateChanged {
+                job_id: id,
+                state: DownloadState::Queued,
+            })
+            .await;
+        self.pump().await;
+        Ok(())
     }
 
     fn state_and_control(
@@ -835,8 +866,7 @@ impl DownloadManager {
 
     /// Starts every queued job that fits the concurrency bound.
     async fn pump(&self) {
-        let inner = Arc::clone(&self.inner);
-        inner.pump().await;
+        self.inner.pump().await;
     }
 }
 
@@ -881,6 +911,44 @@ impl Inner {
         change(&mut entry.job);
         entry.job.updated_at_unix = now_unix();
         Ok(Some(entry.job.clone()))
+    }
+
+    /// The resolved target of `id`, or a configuration error when it was never set.
+    fn source_for(&self, id: JobId) -> Result<ResolvedSource, DownloadError> {
+        let table = self.table();
+        table
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.source.clone())
+            .ok_or_else(|| DownloadError::configuration("the download URL was never resolved"))
+    }
+
+    /// Remembers where a completed file was promoted to, so `remove` and later scans agree.
+    fn remember_final_path(&self, id: JobId, file: PathBuf) {
+        if let Some(entry) = self.table().entries.get_mut(&id) {
+            entry.final_path = Some(file);
+        }
+    }
+
+    /// Validates, applies and persists one state change.
+    ///
+    /// Returns `None` when the job is gone (removed while the worker ran) or when the state
+    /// machine rejected the move; both cases mean the caller must stop working on this job.
+    async fn commit<F>(&self, id: JobId, next: DownloadState, change: F) -> Option<DownloadJob>
+    where
+        F: FnOnce(&mut DownloadJob),
+    {
+        match self.apply(id, next, change) {
+            Ok(Some(job)) => {
+                self.persist(&job).await;
+                Some(job)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, job_id = %id, "could not record the new download state");
+                None
+            }
+        }
     }
 
     /// One scheduler pass: reserve a slot per startable job and spawn its worker.
@@ -973,18 +1041,7 @@ async fn execute(
     job: &DownloadJob,
     cancel: &CancelToken,
 ) -> Result<TransferOutcome, DownloadError> {
-    let source = {
-        let table = inner.table();
-        table
-            .entries
-            .get(&job.id)
-            .and_then(|entry| entry.source.clone())
-    };
-    let Some(source) = source else {
-        return Err(DownloadError::configuration(
-            "the download URL was never resolved",
-        ));
-    };
+    let source = inner.source_for(job.id)?;
 
     let dir = job.options.destination_dir.clone();
     tokio::fs::create_dir_all(&dir)
@@ -994,48 +1051,57 @@ async fn execute(
     let part_path = path::part_path(&dir, job.id);
     let final_path =
         path::destination_for(&dir, job.id, &job.item_name, source.container.as_deref());
+    disk_check(
+        &dir,
+        bytes_still_needed(job, &source),
+        job.options.min_free_bytes,
+    )?;
 
-    let remaining = source
+    let request = transfer_request(&source);
+    let outcome = Transfer::new(
+        &inner.http,
+        &request,
+        TransferTarget::new(&part_path, &final_path).resuming(job.options.resume_policy),
+        cancel,
+    )
+    .with_cancel_behaviour(CancelBehaviour::KeepPart)
+    .run(progress_callback(inner, job.id))
+    .await?;
+
+    inner.remember_final_path(job.id, outcome.file_path.clone());
+    Ok(outcome)
+}
+
+/// How many bytes this attempt still has to write, for the free-space preflight.
+fn bytes_still_needed(job: &DownloadJob, source: &ResolvedSource) -> u64 {
+    source
         .expected_total_bytes
         .map(|total| total.saturating_sub(job.progress.downloaded_bytes))
-        .unwrap_or(0);
-    disk_check(&dir, remaining, job.options.min_free_bytes)?;
+        .unwrap_or(0)
+}
 
-    let request = DownloadRequest {
+fn transfer_request(source: &ResolvedSource) -> DownloadRequest {
+    DownloadRequest {
         url: source.url.clone(),
         bearer_token: source.bearer_token.clone(),
         expected_total_bytes: source.expected_total_bytes,
         headers: source.headers.clone(),
-    };
+    }
+}
 
+/// Bridges transfer events to the job table and the UI, without blocking the worker.
+fn progress_callback(
+    inner: &Arc<Inner>,
+    job_id: JobId,
+) -> impl FnMut(TransferEvent) + Send + 'static {
     let sink = ProgressSink {
         inner: Arc::clone(inner),
-        job_id: job.id,
+        job_id,
     };
-    let on_event = move |event: TransferEvent| match event {
+    move |event: TransferEvent| match event {
         TransferEvent::Progress(progress) => sink.record(progress),
-        other => tracing::trace!(job_id = %job.id, "transfer event {other:?}"),
-    };
-
-    let outcome = transfer_with_cancel_behaviour(
-        &inner.http,
-        &request,
-        &part_path,
-        &final_path,
-        job.options.resume_policy,
-        CancelBehaviour::KeepPart,
-        on_event,
-        cancel,
-    )
-    .await?;
-
-    {
-        let mut table = inner.table();
-        if let Some(entry) = table.entries.get_mut(&job.id) {
-            entry.final_path = Some(outcome.file_path.clone());
-        }
+        other => tracing::trace!(job_id = %job_id, "transfer event {other:?}"),
     }
-    Ok(outcome)
 }
 
 /// Writes progress into the job table and forwards it to the UI without ever blocking a worker.
@@ -1065,118 +1131,126 @@ impl ProgressSink {
     }
 }
 
+/// Records the terminal outcome of one worker: completed, paused/cancelled, or failed.
 async fn finish(
     inner: &Arc<Inner>,
     job: &DownloadJob,
     result: Result<TransferOutcome, DownloadError>,
     intent: &Arc<Mutex<CancelIntent>>,
 ) {
-    let part = path::part_path(&job.options.destination_dir, job.id);
     match result {
-        Ok(outcome) => {
-            let metadata = {
-                let table = inner.table();
-                table
-                    .entries
-                    .get(&job.id)
-                    .and_then(|entry| entry.metadata.clone())
-            };
-            let offline = offline_item(job, metadata.as_ref(), &outcome);
-            let completed = match inner.apply(job.id, DownloadState::Completed, |job| {
-                job.progress.downloaded_bytes = outcome.bytes_written;
-                job.progress.total_bytes = Some(outcome.bytes_written);
-                job.progress.bytes_per_second = None;
-                job.partial_path = None;
-                job.last_error = None;
-            }) {
-                Ok(Some(completed)) => completed,
-                Ok(None) => return,
-                Err(error) => {
-                    tracing::warn!(%error, job_id = %job.id, "could not record completion");
-                    return;
-                }
-            };
-            inner.persist(&completed).await;
-            if let Err(error) = inner.store.save_offline(&offline).await {
-                tracing::warn!(%error, job_id = %job.id, "could not save the offline item");
-            }
-            inner
-                .emit(DownloadEvent::StateChanged {
-                    job_id: job.id,
-                    state: DownloadState::Completed,
-                })
-                .await;
-            inner
-                .emit(DownloadEvent::Completed {
-                    job_id: job.id,
-                    offline: Box::new(offline),
-                })
-                .await;
-        }
-        Err(DownloadError::Cancelled) => {
-            let intent = *lock(intent);
-            let next = match intent {
-                CancelIntent::Pause | CancelIntent::Shutdown => DownloadState::Paused,
-                CancelIntent::Cancel | CancelIntent::Remove => DownloadState::Cancelled,
-            };
-            if matches!(next, DownloadState::Cancelled) {
-                remove_file_if_present(&part).await;
-            }
-            let partial = match next {
-                DownloadState::Paused => Some(part),
-                _ => None,
-            };
-            let updated = match inner.apply(job.id, next, |job| {
-                job.partial_path = partial;
-            }) {
-                Ok(Some(updated)) => updated,
-                Ok(None) => return,
-                Err(error) => {
-                    tracing::warn!(%error, job_id = %job.id, "could not record cancellation");
-                    return;
-                }
-            };
-            inner.persist(&updated).await;
-            inner
-                .emit(DownloadEvent::StateChanged {
-                    job_id: job.id,
-                    state: next,
-                })
-                .await;
-        }
-        Err(error) => {
-            let reason = error.user_message();
-            let retryable = error.is_retryable();
-            tracing::warn!(%error, job_id = %job.id, "download failed");
-            let partial = part.clone();
-            let updated = match inner.apply(job.id, DownloadState::Failed, |job| {
-                job.last_error = Some(reason.clone());
-                job.attempts = job.attempts.saturating_add(1);
-                job.partial_path = Some(partial);
-            }) {
-                Ok(Some(updated)) => updated,
-                Ok(None) => return,
-                Err(transition) => {
-                    tracing::warn!(%transition, job_id = %job.id, "could not record failure");
-                    return;
-                }
-            };
-            inner.persist(&updated).await;
-            inner
-                .emit(DownloadEvent::StateChanged {
-                    job_id: job.id,
-                    state: DownloadState::Failed,
-                })
-                .await;
-            inner
-                .emit(DownloadEvent::Failed {
-                    job_id: job.id,
-                    reason,
-                    retryable,
-                })
-                .await;
-        }
+        Ok(outcome) => record_completed(inner, job, outcome).await,
+        Err(DownloadError::Cancelled) => record_cancelled(inner, job, intent).await,
+        Err(error) => record_failed(inner, job, error).await,
     }
+}
+
+/// Promotes the job to `Completed` and publishes it to the offline catalogue.
+async fn record_completed(inner: &Arc<Inner>, job: &DownloadJob, outcome: TransferOutcome) {
+    let metadata = {
+        let table = inner.table();
+        table
+            .entries
+            .get(&job.id)
+            .and_then(|entry| entry.metadata.clone())
+    };
+    let offline = offline_item(job, metadata.as_ref(), &outcome);
+    if inner
+        .commit(job.id, DownloadState::Completed, |job| {
+            job.progress.downloaded_bytes = outcome.bytes_written;
+            job.progress.total_bytes = Some(outcome.bytes_written);
+            job.progress.bytes_per_second = None;
+            job.partial_path = None;
+            job.last_error = None;
+        })
+        .await
+        .is_none()
+    {
+        return;
+    }
+    if let Err(error) = inner.store.save_offline(&offline).await {
+        tracing::warn!(%error, job_id = %job.id, "could not save the offline item");
+    }
+    inner
+        .emit(DownloadEvent::StateChanged {
+            job_id: job.id,
+            state: DownloadState::Completed,
+        })
+        .await;
+    inner
+        .emit(DownloadEvent::Completed {
+            job_id: job.id,
+            offline: Box::new(offline),
+        })
+        .await;
+}
+
+/// Turns a cancelled transfer into the state the caller asked for: `Paused` keeps the `.part`
+/// file, `Cancelled` (and `Remove`) discards it.
+async fn record_cancelled(
+    inner: &Arc<Inner>,
+    job: &DownloadJob,
+    intent: &Arc<Mutex<CancelIntent>>,
+) {
+    let part = path::part_path(&job.options.destination_dir, job.id);
+    let next = match *lock(intent) {
+        CancelIntent::Pause | CancelIntent::Shutdown => DownloadState::Paused,
+        CancelIntent::Cancel | CancelIntent::Remove => DownloadState::Cancelled,
+    };
+    if matches!(next, DownloadState::Cancelled) {
+        remove_file_if_present(&part).await;
+    }
+    let partial = match next {
+        DownloadState::Paused => Some(part),
+        _ => None,
+    };
+    if inner
+        .commit(job.id, next, |job| {
+            job.partial_path = partial;
+        })
+        .await
+        .is_none()
+    {
+        return;
+    }
+    inner
+        .emit(DownloadEvent::StateChanged {
+            job_id: job.id,
+            state: next,
+        })
+        .await;
+}
+
+/// Marks the job `Failed`, keeping the `.part` file so a retry can resume it.
+async fn record_failed(inner: &Arc<Inner>, job: &DownloadJob, error: DownloadError) {
+    let part = path::part_path(&job.options.destination_dir, job.id);
+    let reason = error.user_message();
+    let retryable = error.is_retryable();
+    tracing::warn!(%error, job_id = %job.id, "download failed");
+    if inner
+        .commit(job.id, DownloadState::Failed, |job| {
+            job.last_error = Some(reason.clone());
+            job.attempts = job.attempts.saturating_add(1);
+            job.partial_path = Some(part);
+        })
+        .await
+        .is_none()
+    {
+        return;
+    }
+    inner
+        .emit(DownloadEvent::StateChanged {
+            job_id: job.id,
+            state: DownloadState::Failed,
+        })
+        .await;
+    inner
+        .emit(DownloadEvent::Failed {
+            job_id: job.id,
+            reason,
+            retryable,
+        })
+        .await;
 }
 
 fn offline_item(

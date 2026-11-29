@@ -1,7 +1,7 @@
 //! URL redaction.
 //!
 //! Download URLs may carry an access token in the query string. Every string produced for logs,
-//! errors or [`std::fmt::Debug`] output goes through [`url`], which keeps only
+//! errors or [`std::fmt::Debug`] output goes through [`url()`], which keeps only
 //! `scheme://host[:port]/path` and replaces the whole query with `<redacted>`.
 
 use url::Url;

@@ -52,6 +52,23 @@ pub struct CurrentItem {
     pub is_offline: bool,
 }
 
+/// Picks the default track of `tracks`, falling back to the first one.
+fn preferred_track(tracks: &[TrackInfo]) -> Option<i32> {
+    tracks
+        .iter()
+        .find(|track| track.is_default)
+        .or_else(|| tracks.first())
+        .map(|track| track.index)
+}
+
+/// The selection to apply when the engine announces the streams it found.
+fn pick_tracks(audio: &[TrackInfo], subtitles: &[TrackInfo]) -> TrackSelection {
+    TrackSelection {
+        audio_index: preferred_track(audio),
+        subtitle_index: preferred_track(subtitles),
+    }
+}
+
 /// Read-only view for the UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackSnapshot {
@@ -144,6 +161,9 @@ impl PlaybackController {
     }
 
     /// Queues an item to play after the current one ends.
+    ///
+    /// An item that is already queued (same [`ItemId`]) is ignored, so a double click cannot
+    /// play it twice.
     pub fn enqueue(&mut self, item: QueuedItem) {
         if !self
             .queue
@@ -162,10 +182,7 @@ impl PlaybackController {
 
     /// Starts playback of `request`, rejecting impossible transitions instead of guessing.
     pub async fn play(&mut self, request: PlaybackRequest) -> Result<(), PlaybackError> {
-        let next = PlaybackState::Preparing;
-        if !self.state.can_transition_to(&next) {
-            return Err(PlaybackError::illegal(&self.state, &next));
-        }
+        self.require_transition(&PlaybackState::Preparing)?;
         self.position = request.start_position_ticks.max(0);
         self.duration = request.duration_ticks;
         self.tracks = request.tracks;
@@ -185,11 +202,10 @@ impl PlaybackController {
         self.handle
             .send(PlaybackCommand::Play(Box::new(request)))
             .await?;
-        self.state = next;
+        self.state = PlaybackState::Preparing;
         self.current = Some(current);
         self.last_report = Instant::now();
-        self.report(|reporter, report| reporter.report_start(report))
-            .await;
+        self.report_started().await;
         Ok(())
     }
 
@@ -204,28 +220,26 @@ impl PlaybackController {
     }
 
     pub async fn pause(&mut self) -> Result<(), PlaybackError> {
-        let next = PlaybackState::Paused;
-        if !self.state.can_transition_to(&next) {
-            return Err(PlaybackError::illegal(&self.state, &next));
-        }
+        self.require_transition(&PlaybackState::Paused)?;
         self.handle.send(PlaybackCommand::Pause).await?;
-        self.state = next;
-        self.report(|reporter, report| reporter.report_progress(report))
-            .await;
+        self.state = PlaybackState::Paused;
+        self.report_progress().await;
         Ok(())
     }
 
     pub async fn resume(&mut self) -> Result<(), PlaybackError> {
-        let next = PlaybackState::Playing;
-        if !self.state.can_transition_to(&next) {
-            return Err(PlaybackError::illegal(&self.state, &next));
-        }
+        self.require_transition(&PlaybackState::Playing)?;
         self.handle.send(PlaybackCommand::Resume).await?;
-        self.state = next;
+        self.state = PlaybackState::Playing;
         Ok(())
     }
 
     /// Seeks within the loaded media, clamped to `0..=duration` when the duration is known.
+    ///
+    /// Deliberate command-query separation exception: the seek is a command, and the returned
+    /// value is the position that was actually applied after clamping. The UI needs that value
+    /// to keep its scrubber honest, and recomputing the clamp outside the controller would
+    /// duplicate the duration rule. Callers that ignore the result still get the seek.
     pub async fn seek_to(&mut self, ticks: Ticks) -> Result<Ticks, PlaybackError> {
         if !self.state.is_active() {
             return Err(PlaybackError::NotPlaying);
@@ -246,6 +260,10 @@ impl PlaybackController {
         Ok(target)
     }
 
+    /// Sets the volume and returns the level that was applied after clamping.
+    ///
+    /// Same deliberate command-query exception as [`Self::seek_to`]: the UI shows the clamped
+    /// level, and only the controller knows the `0.0..=1.0` rule.
     pub async fn set_volume(&mut self, level: f32) -> Result<f32, PlaybackError> {
         if !level.is_finite() {
             return Err(PlaybackError::CommandRejected {
@@ -297,8 +315,7 @@ impl PlaybackController {
             return Ok(());
         }
         self.handle.send(PlaybackCommand::Stop).await?;
-        self.report(|reporter, report| reporter.report_stopped(report))
-            .await;
+        self.report_stopped().await;
         self.state = PlaybackState::Idle;
         self.current = None;
         self.position = 0;
@@ -311,37 +328,15 @@ impl PlaybackController {
     pub async fn handle_event(&mut self, event: PlaybackEvent) -> Result<(), PlaybackError> {
         match event {
             PlaybackEvent::StateChanged(next) => {
-                if !self.state.can_transition_to(&next) {
-                    return Err(PlaybackError::illegal(&self.state, &next));
-                }
+                self.require_transition(&next)?;
                 self.state = next;
             }
             PlaybackEvent::Position {
                 position_ticks,
                 duration_ticks,
-            } => {
-                self.position = position_ticks.max(0);
-                if let Some(duration) = duration_ticks {
-                    self.duration = Some(duration);
-                }
-                self.progress_dirty = true;
-                if self.last_report.elapsed() >= self.report_interval {
-                    self.report(|reporter, report| reporter.report_progress(report))
-                        .await;
-                }
-            }
+            } => self.on_position(position_ticks, duration_ticks).await,
             PlaybackEvent::TracksAvailable { audio, subtitles } => {
-                let pick = |tracks: &[TrackInfo]| {
-                    tracks
-                        .iter()
-                        .find(|track| track.is_default)
-                        .or_else(|| tracks.first())
-                        .map(|track| track.index)
-                };
-                self.tracks = TrackSelection {
-                    audio_index: pick(&audio),
-                    subtitle_index: pick(&subtitles),
-                };
+                self.tracks = pick_tracks(&audio, &subtitles);
             }
             PlaybackEvent::VolumeChanged { level, muted } => {
                 self.volume = level.clamp(0.0, 1.0);
@@ -350,21 +345,43 @@ impl PlaybackController {
             PlaybackEvent::Ended => {
                 self.position = self.duration.unwrap_or(self.position);
                 self.progress_dirty = true;
-                self.report(|reporter, report| reporter.report_stopped(report))
-                    .await;
+                self.report_stopped().await;
                 self.state = PlaybackState::Ended;
             }
-            PlaybackEvent::Failed(failure) => {
-                self.warning = Some(failure.message.clone());
-                self.report(|reporter, report| reporter.report_stopped(report))
-                    .await;
-                self.state = PlaybackState::Failed(PlaybackFailure {
-                    message: "Playback failed.".to_owned(),
-                    recoverable: failure.recoverable,
-                });
-            }
+            PlaybackEvent::Failed(failure) => self.on_failed(failure).await,
         }
         Ok(())
+    }
+
+    /// Records an engine position update and reports progress when the interval has elapsed.
+    async fn on_position(&mut self, position_ticks: Ticks, duration_ticks: Option<Ticks>) {
+        self.position = position_ticks.max(0);
+        if let Some(duration) = duration_ticks {
+            self.duration = Some(duration);
+        }
+        self.progress_dirty = true;
+        if self.last_report.elapsed() >= self.report_interval {
+            self.report_progress().await;
+        }
+    }
+
+    /// Keeps the engine's message for the UI, reports the final position and enters `Failed`.
+    async fn on_failed(&mut self, failure: PlaybackFailure) {
+        self.warning = Some(failure.message.clone());
+        self.report_stopped().await;
+        self.state = PlaybackState::Failed(PlaybackFailure {
+            message: "Playback failed.".to_owned(),
+            recoverable: failure.recoverable,
+        });
+    }
+
+    /// Fails when `next` is unreachable from the current state; the caller then applies it.
+    fn require_transition(&self, next: &PlaybackState) -> Result<(), PlaybackError> {
+        if self.state.can_transition_to(next) {
+            Ok(())
+        } else {
+            Err(PlaybackError::illegal(&self.state, next))
+        }
     }
 
     /// Periodic housekeeping: reports progress while playing and the interval has elapsed.
@@ -373,8 +390,7 @@ impl PlaybackController {
             && self.progress_dirty
             && self.last_report.elapsed() >= self.report_interval
         {
-            self.report(|reporter, report| reporter.report_progress(report))
-                .await;
+            self.report_progress().await;
         }
     }
 
@@ -389,6 +405,28 @@ impl PlaybackController {
         self.handle.events.try_recv().ok()
     }
 
+    /// Reports the start of the current item; best-effort, offline stays local.
+    async fn report_started(&mut self) {
+        self.report(|reporter, report| reporter.report_start(report))
+            .await;
+    }
+
+    /// Reports the current position as progress; best-effort.
+    async fn report_progress(&mut self) {
+        self.report(|reporter, report| reporter.report_progress(report))
+            .await;
+    }
+
+    /// Reports the position playback stopped at; best-effort.
+    async fn report_stopped(&mut self) {
+        self.report(|reporter, report| reporter.report_stopped(report))
+            .await;
+    }
+
+    /// Calls one of the [`SessionReporter`] methods with the current session snapshot.
+    ///
+    /// Offline playback never touches the network, and a reporting failure only raises a warning:
+    /// it must never fail playback (see `docs/PLAYBACK.md`).
     async fn report<F>(&mut self, call: F)
     where
         F: for<'a> FnOnce(
