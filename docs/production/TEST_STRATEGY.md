@@ -29,12 +29,33 @@ Coverage is reported as a diagnostic (`cargo llvm-cov`), never as a substitute f
 - Reset = delete `.lab/`; teardown = `scripts/lab/stop.sh`. Nothing outside `.lab/` is touched.
 - Credentials are generated per run, never reused, never committed.
 
-## 3. Mock server requirements (P5-A)
+## 3. Mock server (P5-A, implemented)
 
-The current mock matches on path only, so it cannot distinguish `startIndex=0` from `startIndex=60`,
-cannot serve different playback-info responses per capability profile, and cannot simulate faults.
-Required: method+path+query matching, request sequencing, delayed/aborted bodies, malformed JSON and
-malformed `Content-Range`, and 401-after-N-requests for re-auth tests.
+`rustflix_ferrofin_api::testing::mock_server` is the one harness; `crates/downloads` and `crates/auth`
+reuse it through the `testing` feature instead of keeping a second copy. The rules are documented in
+the module itself, because that is where the next agent will look:
+
+- **Matching is method + path + query.** Method compares case-insensitively, path compares byte for
+  byte against the raw (still percent-encoded) request target, and the query is compared as decoded
+  `(name, value)` pairs with `QueryMatch`: `Any` (default), `Subset` (each route pair must be
+  present, extra request parameters allowed — this is what keeps routes readable) or `Exact`.
+- **Order is deterministic.** The most specific route wins (`Exact` > `Subset` > `Any`); among equals
+  the most recently registered wins. A test can therefore register a broad default and a narrow
+  case in either order.
+- **A route can hold a sequence** (`route_sequence`, `route_sequence_query`): the *n*-th matching
+  request gets the *n*-th response. **Exhaustion policy: the last response repeats forever**, so a
+  single-response route behaves exactly like it always did and a sequence never fails a test
+  silently. An unscripted *path* is still a `404` that names the request it could not answer.
+- **Faults live on `MockResponse`:** delayed headers, delayed body, mid-body abort
+  (`abort_after`), a body shorter than its declared `Content-Length` (`declared_length`), no
+  `Content-Length` at all (`without_content_length`), malformed JSON (`raw_json`), malformed
+  `Content-Range` (a plain header), `500` with `text/html` (`html`) and a cross-host `Location`
+  (`redirect`).
+
+Writing a route is five lines — see the module docs for the example; the short version is
+`server.route_query("GET", "/Items", QueryMatch::param("startIndex", "60"), MockResponse::json(200, …))`.
+
+The regressions this unlocks are listed in §7; nothing here is a runtime dependency.
 
 ## 4. Fault injection
 
@@ -68,5 +89,7 @@ platform; TV/D-pad only after the input path is proven.
 
 - No live-server test execution yet (P3-A closes this).
 - No UI automation; `dioxus-native` has no test harness for events.
-- No fault injection; download tests cover happy paths and some error paths only.
+- Fault injection exists at the transport level (§3) and is used by the regressions in
+  `crates/app-core/tests/regressions.rs`; DNS failure and a full 416-on-resume path through the
+  queue are still unexercised.
 - No performance harness; startup/RSS numbers are anecdotal.
