@@ -32,7 +32,7 @@ impl Session {
             server_id,
             token: stored.token(),
             user_id: stored.user(),
-            user_name: stored.user_name.clone(),
+            user_name: stored.user_name,
             created_at_unix: stored.created_at_unix,
         }
     }

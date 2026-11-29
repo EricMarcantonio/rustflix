@@ -52,7 +52,9 @@ impl AuthError {
     pub fn user_message(&self) -> String {
         match self {
             Self::Api(err) => err.user_message(),
-            Self::Io { .. } => "Could not save your sign-in on this device.".to_owned(),
+            Self::Io { .. } => {
+                "Could not read or write the saved sign-in on this device. Sign in again.".to_owned()
+            }
             Self::InsecurePermissions { .. } => {
                 "The saved sign-in is readable by other users on this device, so it was refused. Sign in again.".to_owned()
             }
