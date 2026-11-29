@@ -260,6 +260,10 @@ impl PlaybackController {
         Ok(target)
     }
 
+    /// Sets the volume and returns the level that was applied after clamping.
+    ///
+    /// Same deliberate command-query exception as [`Self::seek_to`]: the UI shows the clamped
+    /// level, and only the controller knows the `0.0..=1.0` rule.
     pub async fn set_volume(&mut self, level: f32) -> Result<f32, PlaybackError> {
         if !level.is_finite() {
             return Err(PlaybackError::CommandRejected {
