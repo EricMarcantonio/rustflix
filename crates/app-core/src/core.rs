@@ -492,16 +492,28 @@ impl AppCore {
     }
 
     /// Episodes of a single season (used when a season is opened directly).
+    ///
+    /// Reads page by page up to [`MAX_EPISODES`]: one [`PAGE_SIZE`] page is not the whole season,
+    /// so returning the first page alone would drop the tail of a long season without a word.
     pub async fn season_episodes(&self, season_id: &ItemId) -> Result<Vec<MediaItem>, AppError> {
-        let page = self
-            .library_items(
-                &LibraryId::new(season_id.as_str()),
-                Some(MediaKind::Episode),
-                Some((SORT_BY_INDEX, SortOrder::Ascending)),
-                0,
-            )
-            .await?;
-        Ok(page.items.into_iter().take(MAX_EPISODES).collect())
+        let mut episodes: Vec<MediaItem> = Vec::new();
+        let mut start_index = 0;
+        loop {
+            let page = self
+                .library_items(
+                    &LibraryId::new(season_id.as_str()),
+                    Some(MediaKind::Episode),
+                    Some((SORT_BY_INDEX, SortOrder::Ascending)),
+                    start_index,
+                )
+                .await?;
+            let room = MAX_EPISODES.saturating_sub(episodes.len());
+            episodes.extend(page.items.iter().take(room).cloned());
+            match next_page(episodes.len(), &page) {
+                Some(next) => start_index = next,
+                None => return Ok(episodes),
+            }
+        }
     }
 
     /// Artwork URL for an item.
@@ -735,6 +747,20 @@ fn paged_children_query(
     }
 }
 
+/// Offset of the page to read next, or `None` when the season has been read out.
+///
+/// Three ways to stop: [`MAX_EPISODES`] is reached, the server returned no items, or the server
+/// cannot offer a following page (short page, or the total it reported is reached). A *full* page
+/// whose total the server did not report keeps going: [`ItemsPage::has_more`] answers `false` for
+/// "unknown", so that decision rests on [`ItemsPage::next_start_index`], which only promises a
+/// page after one that could be followed by another.
+fn next_page(accumulated: usize, page: &ItemsPage) -> Option<u32> {
+    if accumulated >= MAX_EPISODES || page.items.is_empty() {
+        return None;
+    }
+    page.next_start_index()
+}
+
 /// Children of `parent` in server order: seasons of a series, episodes of a season.
 fn index_ordered_query(parent: &ItemId, kind: MediaKind) -> ItemsQuery {
     ItemsQuery::in_parent(parent.clone())
@@ -797,3 +823,64 @@ pub fn now_unix() -> i64 {
 
 /// Re-exported for the UI so it never needs `rustflix_ferrofin_api` directly.
 pub use rustflix_ferrofin_api::SortOrder as UserSortOrder;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One server page of `count` episodes, as the client would hand it back.
+    fn page(count: usize, start_index: u32, total: Option<u32>) -> ItemsPage {
+        ItemsPage {
+            items: (0..count)
+                .map(|index| {
+                    MediaItem::new(
+                        format!("ep-{index}"),
+                        format!("Episode {index}"),
+                        MediaKind::Episode,
+                    )
+                })
+                .collect(),
+            total_record_count: total,
+            start_index,
+            limit: Some(PAGE_SIZE),
+        }
+    }
+
+    fn full_page(total: Option<u32>) -> ItemsPage {
+        page(PAGE_SIZE as usize, 0, total)
+    }
+
+    #[test]
+    fn paging_stops_at_the_episode_limit() {
+        let endless = full_page(Some(10_000));
+        assert_eq!(next_page(MAX_EPISODES, &endless), None);
+        assert_eq!(next_page(MAX_EPISODES + 1, &endless), None);
+        // One short of the limit still asks for the page that fills it.
+        assert_eq!(next_page(MAX_EPISODES - 1, &endless), Some(PAGE_SIZE));
+    }
+
+    #[test]
+    fn paging_stops_on_an_empty_page() {
+        let empty = page(0, PAGE_SIZE, Some(10_000));
+        assert_eq!(next_page(0, &empty), None);
+    }
+
+    #[test]
+    fn paging_stops_when_the_server_has_no_more() {
+        let all_in_one_page = full_page(Some(PAGE_SIZE));
+        assert!(!all_in_one_page.has_more());
+        assert_eq!(next_page(0, &all_in_one_page), None);
+
+        let short_page = page(3, 0, Some(PAGE_SIZE));
+        assert!(!short_page.has_more());
+        assert_eq!(next_page(0, &short_page), None);
+    }
+
+    #[test]
+    fn paging_continues_after_a_full_page_of_unknown_length() {
+        let unknown_total = full_page(None);
+        // "Unknown" is not a claim of more, so the page shape alone has to keep the loop going.
+        assert!(!unknown_total.has_more());
+        assert_eq!(next_page(0, &unknown_total), Some(PAGE_SIZE));
+    }
+}
