@@ -1,8 +1,9 @@
 # ADR-0003: Playback engine selection
 
-Status: **proposed** (nothing was played on this host — see *Validation status*)
+Status: **proposed** (engine-level playback only, never inside the app — see §3.1 and
+*Validation status*; licensing open in ADR-0012)
 Owner: T4 playback spike, branch `agent/playback-spike`
-Last evidence update: 2026-11-28
+Last evidence update: 2026-11-29 (playback adapter, §3.1)
 Supersedes: nothing. Related: ADR-0001 (Dioxus `native` renderer), `docs/PLAYBACK.md`,
 `crates/domain/src/playback.rs` (playback contract).
 
@@ -67,6 +68,53 @@ What that buys the decision, and what it does not:
   time (pre-generated bindings, `cargo:rustc-link-lib=mpv`).
 - **Not measured — and not claimed:** anything about decode, hw acceleration, seeking, subtitles,
   memory, or presenting a frame into the app window. No frame was decoded on this host.
+
+## 3.1 Measured on this host (2026-11-29): the playback adapter
+
+Status stays **proposed**. This section adds *engine-level* evidence gathered by issue #6 (P3-B);
+it does not settle the licensing question, which is
+[ADR-0012](../production/DECISIONS/0012-playback-licensing.md)'s to answer, and it does not verify
+presentation inside the app, which §4.2 leaves open.
+
+Host: macOS arm64 (`aarch64-apple-darwin`), 16 GiB RAM, `rustc`/`cargo` 1.99.1,
+`ffmpeg 9.0.2_1` (Homebrew). Engine: `mpv 0.42.0_1` installed with `brew install mpv`
+(2026-11-28 22:11 EST), libmpv client API 2.2, binding `libmpv2` 7.0.1 / `libmpv2-sys` 4.0.1.
+Adapter: `crates/playback-desktop` behind the non-default `libmpv` feature, not yet referenced by
+the desktop app. Fixtures: `scripts/media/make-media.sh` (ffmpeg-generated, no third-party input).
+
+### Measured
+
+| # | Claim | Command / source |
+|---|---|---|
+| 1 | The binding builds **and links** on macOS arm64 once a library search path is supplied | `cargo test --features libmpv` in `crates/playback-desktop`; 3-package graph (`libmpv2`, `libmpv2-sys`, nothing else new). `libmpv2-sys` emits `cargo:rustc-link-lib=mpv` with **no** search path, so the crate's `build.rs` adds `/opt/homebrew/lib` plus an rpath; `LIBMPV_LIB_DIR` overrides it |
+| 2 | A live handle answers the capability probe | `MpvEngine::start()` reported `mpv-version = "mpv v0.42.0"`, `probe=Confirmed`, 14 container spellings (declared list narrowed by `demuxer-lavf-list`) |
+| 3 | A real file plays through the adapter, headless | `h264_aac.mp4`, `vo=null`/`ao=null`: reached `Playing`, 60 `Position` samples, max **5.867 s**, `Ended` at EOF, no failure event |
+| 4 | Seek works and lands on the requested tick | `seek 3.000 absolute+exact` issued at 1.0 s; first sample at/after the target was exactly **3.000 s**; playback continued to EOF |
+| 5 | Track switching does not restart playback | `two_audio.mp4`, `aid=2` mid-playback: playback continued, `Ended`, no failure and no second load |
+| 6 | Every generated fixture plays in libmpv | `h264_aac.mp4` (H.264/AAC), `hevc_aac.mkv` (HEVC/AAC), `vp9_opus.webm` (VP9/Opus), `awkward.mpegts` (H.264/AAC in MPEG-TS) — all four reached `Ended`, max 5.867–5.888 s |
+| 7 | Decoding really happened (library level, **mpv CLI, not the adapter**) | `mpv -v --vo=null --ao=null h264_aac.mp4` logged `Selected decoder: h264 - H.264 / AVC …`, `h264: Reinit context to 320x192, pix_fmt: yuv420p`, `VO: [null] 320x180 yuv420p` |
+| 8 | Process memory for a 6 s 320x180 file, **mpv CLI** | `/usr/bin/time -l mpv --vo=null --ao=null`: `maximum resident set size 125 566 976 B` (≈120 MiB), `peak memory footprint 47 367 392 B` (≈45 MiB). Process-level, not adapter-only; no 1080p/4K figure exists |
+| 9 | A window and audio output *are* possible on this host — **mpv CLI only** | `mpv --vo=gpu-next --ao=coreaudio --hwdec=videotoolbox`: `VO: [gpu-next] 320x180 videotoolbox[nv12]`, `AO: [coreaudio] 48000Hz stereo 2ch floatp`, `hwdec-current=videotoolbox` steady for 3 s |
+| 10 | The fixtures are what they claim to be | `ffprobe` per file (codecs, language tags, 6 s durations) and `make-media.sh --verify` (sha256 manifest, all OK) |
+| 11 | Licensing constraint is real on this host, not hypothetical | `brew info mpv` → `License: GPL-2.0-or-later AND LGPL-2.1-or-later`; `otool -L …/libmpv.2.dylib` shows Homebrew `ffmpeg` (`libavcodec.63`) built with `--enable-gpl --enable-libx264 --enable-libx265`. The installed engine is the GPL variant ADR-0012 §1 warns about |
+
+### Not measured — and therefore not claimed
+
+- **The adapter driving a real video output.** Every adapter run used `vo=null`. The windowed run
+  in row 9 went through the `mpv` binary, not through `MpvEngine`. Nothing here says the adapter
+  can put a frame into a window, and nothing here touches §4.2's macOS compositing question.
+- **Hardware decode as observed by the adapter.** `hwdec=videotoolbox` is forwarded as an option,
+  but `hwdec-current` is not observed by the adapter, so `EngineCapabilities::hardware_decode`
+  remains a declaration even though row 9 shows VideoToolbox engaging for 320x180 H.264.
+- **Subtitles.** `subs.srt` and `subs.ass` are generated and checksummed; no command surface loads
+  them yet, so no subtitle rendering claim exists.
+- **Track enumeration.** `PlaybackEvent::TracksAvailable` is never emitted. `aid`/`sid` selection is
+  implemented, but the adapter assumes the server's stream index is mpv's track id, which is false
+  in general (mpv ids include the video track) — a recorded follow-up, not a supported behaviour.
+- **Seek latency distribution.** One local `absolute+exact` seek at 3.0 s on one 6 s file, once. No
+  p50/p95, no `DirectStream`/HTTP source, no buffering-bound case.
+- **The 1080p/4K matrix, AV1/MPEG-2/VC-1, `DirectStream` over HTTP, A/V sync, and a packaged
+  `.app`.** Unchanged from §9: still `proposed`.
 
 ## 4. How each option would put video into a wgpu/winit window
 
@@ -260,11 +308,14 @@ Negative / accepted costs:
 
 ## 9. Validation status
 
-**`proposed`.** No file was played. On this host there is no libmpv, no GStreamer, no media file, no
-Ferrofin/Jellyfin server and no display; the two probe crates fail at link/system-dev resolution
-(recorded in `spikes/playback/HOST_PROBE.md`). Therefore **no** claim in §5 about codec coverage,
-hardware decode, subtitle rendering, seek latency or memory is a measured result — every such cell
-is documentation-derived or untested, as labelled.
+**`proposed`.** *Updated 2026-11-29:* an engine now exists and has played files. §3.1 records a
+headless, engine-level run — libmpv 0.42.0 built and linked, four generated fixtures played to EOF
+headless through `crates/playback-desktop`, one seek landing exactly on its target, one audio-track
+switch. That is **not** app playback: nothing was presented in a window, no subtitle was rendered,
+hardware decode was not observed by the adapter, and licensing is still open (ADR-0012). Every cell
+in §5 about presentation, subtitle rendering, seek latency distribution, the 1080p/4K matrix and
+memory under those conditions therefore remains documentation-derived or untested, exactly as
+labelled. `docs/production/PLATFORM_SUPPORT.md` keeps macOS at E1 for playback.
 
 To move `proposed → accepted`, then `→ verified`:
 
