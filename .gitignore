@@ -31,6 +31,9 @@ secrets/
 # Agent worktrees (independent checkouts, not part of main checkout)
 /.agent-worktrees/
 
+# Local Ferrofin compatibility lab (pinned server binary, data, media, credentials)
+/.lab/
+
 # Caches
 .artifacts/
 .dioxus/
