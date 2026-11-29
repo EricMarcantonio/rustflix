@@ -22,8 +22,52 @@ unsound = "all"
 # introspection), not by any path that parses server-supplied data. Remove on the wayland/zbus
 # bump tracked in issue #10.
 ignore = [
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
+    # --- Two high-severity quick-xml 0.30 advisories (XML DoS / quadratic attribute check).
+    # Reached only through wayland-scanner (build-time protocol codegen) and zbus_xml (D-Bus
+    # introspection on the local session bus). No server-supplied data is parsed by this path.
+    {
+        id = "RUSTSEC-2026-0194",
+        reason = "quick-xml 0.30 via wayland-scanner/zbus_xml; no untrusted remote input",
+        expiry = "2027-03-01",
+    },
+    {
+        id = "RUSTSEC-2026-0195",
+        reason = "quick-xml 0.30 via wayland-scanner/zbus_xml; no untrusted remote input",
+        expiry = "2027-03-01",
+    },
+    # --- Unmaintained crates in the GPU/text/D-Bus stack (no vulnerability, no maintained fork
+    # available on the current dependency line). Tracked in issue #10 and reviewed at each
+    # dependency update; expiry forces a re-check instead of silent drift.
+    {
+        id = "RUSTSEC-2024-0436",
+        reason = "paste is unmaintained; transitive through the UI stack, no known vulnerability",
+        expiry = "2027-03-01",
+    },
+    {
+        id = "RUSTSEC-2026-0192",
+        reason = "ttf-parser unmaintained; reached via font shaping for our own UI text",
+        expiry = "2027-03-01",
+    },
+    {
+        id = "RUSTSEC-2026-0206",
+        reason = "rustybuzz unmaintained; font shaping for our own UI text, no untrusted fonts",
+        expiry = "2027-03-01",
+    },
+    {
+        id = "RUSTSEC-2026-0370",
+        reason = "zvariant unmaintained; Linux D-Bus accessibility stack, local bus only",
+        expiry = "2027-03-01",
+    },
+    {
+        id = "RUSTSEC-2026-0371",
+        reason = "zvariant_derive unmaintained; pairs with zvariant, local bus only",
+        expiry = "2027-03-01",
+    },
+    {
+        id = "RUSTSEC-2026-0372",
+        reason = "zbus_names unmaintained; Linux D-Bus accessibility stack, local bus only",
+        expiry = "2027-03-01",
+    },
 ]
 [bans]
 multiple-versions = "warn"

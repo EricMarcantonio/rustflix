@@ -5,10 +5,12 @@
 
 [advisories]
 ignore = [
-    # RUSTSEC-2026-0194 / -0195: quick-xml 0.30.0 (high, XML DoS / quadratic attribute check).
-    # Reached only via wayland-scanner (build-time protocol codegen on Linux) and zbus_xml
-    # (introspection XML from the local session bus). Neither parses server-provided metadata,
-    # artwork or subtitles. Drop these entries when the wayland/zbus bumps land (issue #10).
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
+    "RUSTSEC-2026-0194",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0195",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2024-0436",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0192",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0206",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0370",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0371",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0372",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
 ]
