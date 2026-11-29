@@ -37,7 +37,10 @@ impl PlaybackMode {
 
 /// Where the bytes come from. Offline sources must be playable with no network access, so they
 /// never require a token, refresh or metadata request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is hand-written: a server-provided stream URL can carry `ApiKey=<token>` (measured on
+/// Ferrofin v1.5.3) and `headers` carries the `Authorization` value, so both are redacted.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PlaybackSource {
     Remote {
         item_id: ItemId,
@@ -62,6 +65,54 @@ impl PlaybackSource {
 
     pub fn is_offline(&self) -> bool {
         matches!(self, Self::Offline { .. })
+    }
+}
+
+impl std::fmt::Debug for PlaybackSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Remote {
+                item_id,
+                media_source_id,
+                url,
+                headers,
+            } => f
+                .debug_struct("Remote")
+                .field("item_id", item_id)
+                .field("media_source_id", media_source_id)
+                .field("url", &RedactedUrl(url))
+                .field("headers", &RedactedHeaders(headers))
+                .finish(),
+            Self::Offline { item_id, path } => f
+                .debug_struct("Offline")
+                .field("item_id", item_id)
+                .field("path", path)
+                .finish(),
+        }
+    }
+}
+
+/// Prints a URL without its query, except for the path/keys that carry no secret. Query strings on
+/// media-server URLs routinely contain `ApiKey` or `api_key`; the whole query is dropped.
+struct RedactedUrl<'a>(&'a Url);
+
+impl std::fmt::Debug for RedactedUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut clone = self.0.clone();
+        if clone.query().is_some() {
+            clone.set_query(Some("<redacted>"));
+        }
+        f.write_str(clone.as_str())
+    }
+}
+
+/// Prints header names only. Values are credentials (`Authorization: MediaBrowser … Token="…"`).
+struct RedactedHeaders<'a>(&'a [(String, String)]);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.0.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_tuple("headers").field(&names).finish()
     }
 }
 
@@ -309,6 +360,26 @@ mod tests {
             is_default: false,
         };
         assert_eq!(bare.label(), "Track 5");
+    }
+
+    #[test]
+    fn debug_never_prints_tokens_from_urls_or_headers() {
+        let source = PlaybackSource::Remote {
+            item_id: ItemId::new("i"),
+            media_source_id: "src".into(),
+            url: Url::parse(
+                "http://127.0.0.1:8096/videos/abc/master.m3u8?ApiKey=super-secret-token",
+            )
+            .unwrap(),
+            headers: vec![(
+                "Authorization".to_owned(),
+                "MediaBrowser Token=\"super-secret-token\"".to_owned(),
+            )],
+        };
+        let rendered = format!("{source:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("Authorization"), "{rendered}");
+        assert!(rendered.contains("127.0.0.1"), "{rendered}");
     }
 
     #[test]
