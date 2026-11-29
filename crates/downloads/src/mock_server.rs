@@ -1,10 +1,17 @@
 //! Minimal in-process HTTP/1.1 server used by the transfer and manager tests.
 //!
-//! Hand-rolled on `tokio::net::TcpListener` so the crate needs no extra dev-dependency: one
+//! Hand-rolled on `tokio::net::TcpListener` so the crate needs no runtime dependency: one
 //! request per connection, scripted responses served in order, an optional per-chunk delay to
 //! simulate a slow link, and an optional missing `Content-Length` to simulate a server that
 //! under-delivers. It also records every request and the peak number of concurrent connections,
 //! which is how the queue's concurrency bound is asserted.
+//!
+//! This one answers *in order*, whatever the request was: it is the right tool for queue
+//! behaviour (concurrency, cancellation, ordering). Tests that need to answer a **particular**
+//! request — a resume against one `Range`, a decoy `/Items/.../Download` route that must not be
+//! hit — use the query-aware harness from `rustflix_ferrofin_api::testing` instead, so the
+//! matching rules live in one place. The route-aware transfer tests at the bottom of this file
+//! are the ones that do.
 
 #![allow(dead_code)] // the helpers are shared by several test modules; no test uses all of them.
 
@@ -356,5 +363,242 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert!(response.headers().get("content-length").is_none());
         assert_eq!(response.bytes().await.expect("body").as_ref(), b"abc");
+    }
+}
+
+/// Route-aware transfer tests: resume and restart against the *shared* query-aware harness.
+///
+/// These live in this module because it is test-only. They use
+/// `rustflix_ferrofin_api::testing`, whose matching rules (method + path + query, the most
+/// specific route wins, a sequence repeats its last response) are documented in that module.
+/// The reason to route instead of scripting in order: a decoy `/Items/.../Download` answer can be
+/// registered for another rendition, and a query-blind fixture would hand its body to the test.
+mod route_aware {
+    use std::path::PathBuf;
+
+    use reqwest::Client;
+    use rustflix_domain::ResumePolicy;
+    use rustflix_ferrofin_api::testing::{MockResponse, MockServer, QueryMatch};
+    use tempfile::TempDir;
+    use url::Url;
+
+    use crate::cancel::CancelToken;
+    use crate::error::DownloadError;
+    use crate::transfer::{transfer, DownloadRequest, TransferOutcome, TransferTarget};
+
+    const BODY: &str = "hello world";
+    const DOWNLOAD_PATH: &str = "/Items/abc/Download";
+
+    struct Fixture {
+        server: MockServer,
+        dir: TempDir,
+        client: Client,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            Self {
+                server: MockServer::start().await,
+                dir: TempDir::new().expect("temp dir"),
+                client: Client::new(),
+            }
+        }
+
+        fn part_path(&self) -> PathBuf {
+            self.dir.path().join("payload.part")
+        }
+
+        fn final_path(&self) -> PathBuf {
+            self.dir.path().join("payload.mkv")
+        }
+
+        fn seed_part(&self, bytes: &[u8]) {
+            std::fs::write(self.part_path(), bytes).expect("seed part file");
+        }
+
+        fn part_len(&self) -> u64 {
+            std::fs::metadata(self.part_path())
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        }
+
+        fn read_final(&self) -> String {
+            std::fs::read_to_string(self.final_path()).expect("final file")
+        }
+
+        /// One `200` whose declared length is the whole body but which stops after `bytes`.
+        fn truncating_response(bytes: usize) -> MockResponse {
+            MockResponse::new(200, "application/octet-stream", BODY)
+                .declared_length(BODY.len() as u64)
+                .abort_after(bytes)
+        }
+
+        /// One `206` that continues the body from `start`.
+        fn resume_response(start: usize) -> MockResponse {
+            MockResponse::new(206, "application/octet-stream", &BODY[start..]).header(
+                "Content-Range",
+                format!("bytes {start}-{}/{BODY_LEN}", BODY_LEN - 1),
+            )
+        }
+
+        async fn transfer(
+            &self,
+            rendition: &str,
+            expected_total: Option<u64>,
+        ) -> Result<TransferOutcome, DownloadError> {
+            let url = Url::parse(&format!(
+                "{}{DOWNLOAD_PATH}?mediaSourceId={rendition}",
+                self.server.base_url()
+            ))
+            .expect("download url");
+            let request = DownloadRequest {
+                url,
+                bearer_token: Some("secret-token".to_owned()),
+                expected_total_bytes: expected_total,
+                headers: Vec::new(),
+            };
+            transfer(
+                &self.client,
+                &request,
+                TransferTarget::new(&self.part_path(), &self.final_path())
+                    .resuming(ResumePolicy::ResumeIfPossible),
+                &CancelToken::new(),
+                |_event| {},
+            )
+            .await
+        }
+    }
+
+    const BODY_LEN: usize = BODY.len();
+
+    /// Registers the rendition the test downloads from plus a decoy for another rendition on the
+    /// same path. If query matching were ignored, the decoy (registered later) would win and the
+    /// transfer would fail with a `500`.
+    fn route(fixture: &Fixture, responses: Vec<MockResponse>) -> &MockServer {
+        fixture
+            .server
+            .route_sequence_query(
+                "GET",
+                DOWNLOAD_PATH,
+                QueryMatch::param("mediaSourceId", "src-1"),
+                responses,
+            )
+            .route_query(
+                "GET",
+                DOWNLOAD_PATH,
+                QueryMatch::param("mediaSourceId", "src-2"),
+                MockResponse::text(500, "wrong rendition"),
+            )
+    }
+
+    #[tokio::test]
+    async fn a_truncated_body_keeps_its_bytes_and_the_retry_asks_for_a_range_then_accepts_206() {
+        let fixture = Fixture::new().await;
+        route(
+            &fixture,
+            vec![Fixture::truncating_response(5), Fixture::resume_response(5)],
+        );
+
+        let interrupted = fixture
+            .transfer("src-1", Some(BODY_LEN as u64))
+            .await
+            .expect_err("a body shorter than its Content-Length must fail");
+        assert!(matches!(interrupted, DownloadError::Http { .. }));
+        assert!(
+            !fixture.final_path().exists(),
+            "a truncated transfer never promotes"
+        );
+        assert_eq!(
+            fixture.part_len(),
+            5,
+            "the received bytes are the resume anchor"
+        );
+
+        let outcome = fixture
+            .transfer("src-1", Some(BODY_LEN as u64))
+            .await
+            .expect("the resume succeeds");
+        assert_eq!(outcome.bytes_written, BODY_LEN as u64);
+        assert_eq!(fixture.read_final(), BODY);
+        assert!(!fixture.part_path().exists(), ".part is renamed away");
+
+        let requests = fixture.server.requests_to(DOWNLOAD_PATH);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("range"),
+            None,
+            "a fresh transfer must not ask for a range"
+        );
+        assert_eq!(
+            requests[1].header("range"),
+            Some("bytes=5-"),
+            "the retry resumes from the .part length"
+        );
+        // The decoy rendition was never asked for, and no token reached a URL.
+        assert!(requests
+            .iter()
+            .all(|request| request.query_param("mediaSourceId").as_deref() == Some("src-1")));
+        assert!(requests
+            .iter()
+            .all(|request| !request.query.contains("secret-token")));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_the_range_is_restarted_from_zero_without_a_second_request() {
+        let fixture = Fixture::new().await;
+        fixture.seed_part(&BODY.as_bytes()[..5]);
+        route(
+            &fixture,
+            vec![MockResponse::new(200, "application/octet-stream", BODY)],
+        );
+
+        let outcome = fixture
+            .transfer("src-1", Some(BODY_LEN as u64))
+            .await
+            .expect("a 200 to a range request is the whole file");
+
+        assert_eq!(outcome.bytes_written, BODY_LEN as u64);
+        assert_eq!(
+            fixture.read_final(),
+            BODY,
+            "the stale prefix is rewritten, not appended to"
+        );
+        let requests = fixture.server.requests_to(DOWNLOAD_PATH);
+        assert_eq!(requests.len(), 1, "a 200 body is already the whole file");
+        assert_eq!(requests[0].header("range"), Some("bytes=5-"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_content_range_restarts_from_zero() {
+        let fixture = Fixture::new().await;
+        fixture.seed_part(&BODY.as_bytes()[..5]);
+        route(
+            &fixture,
+            vec![
+                MockResponse::new(206, "application/octet-stream", "garbage")
+                    .header("Content-Range", "bytes nonsense"),
+                MockResponse::new(200, "application/octet-stream", BODY),
+            ],
+        );
+
+        let outcome = fixture
+            .transfer("src-1", Some(BODY_LEN as u64))
+            .await
+            .expect("the restart succeeds");
+
+        assert_eq!(outcome.bytes_written, BODY_LEN as u64);
+        assert_eq!(fixture.read_final(), BODY);
+        let requests = fixture.server.requests_to(DOWNLOAD_PATH);
+        assert_eq!(
+            requests.len(),
+            2,
+            "the unparsable range is discarded and the file is asked for again"
+        );
+        assert_eq!(requests[0].header("range"), Some("bytes=5-"));
+        assert_eq!(
+            requests[1].header("range"),
+            None,
+            "the restart is a plain request for the whole file"
+        );
     }
 }

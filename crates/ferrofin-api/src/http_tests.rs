@@ -21,7 +21,7 @@ use crate::endpoints::{ItemsQuery, SortOrder};
 use crate::error::ApiError;
 use crate::images::ImageRequest;
 use crate::secrets::{ApiToken, Password};
-use crate::testing::mock_server::{MockResponse, MockServer};
+use crate::testing::mock_server::{MockResponse, MockServer, QueryMatch};
 
 fn client_for(server: &MockServer) -> FerrofinClient {
     FerrofinClientBuilder::new(server.base_url())
@@ -848,4 +848,205 @@ async fn auth_session_is_reusable_as_a_token_for_a_new_client() {
         .header("authorization")
         .expect("authorization")
         .contains("Token=\"t-1\""));
+}
+
+// -------------------------------------------------------------------------------------------
+// Query-aware routing, sequencing: the behaviours the path-only fixture could not express.
+// -------------------------------------------------------------------------------------------
+
+/// One page of the `/Items` result with `count` items starting at `start_index`.
+fn items_page(start_index: u32, count: u32, total: u32) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = (0..count)
+        .map(|offset| {
+            json!({
+                "Id": format!("item-{}", start_index + offset),
+                "Name": format!("Movie {}", start_index + offset),
+                "Type": "Movie"
+            })
+        })
+        .collect();
+    json!({ "Items": items, "TotalRecordCount": total, "StartIndex": start_index })
+}
+
+#[tokio::test]
+async fn query_aware_routes_serve_two_pages_of_the_same_endpoint() {
+    let server = MockServer::start().await;
+    server
+        .route_query(
+            "GET",
+            "/Items",
+            QueryMatch::param("startIndex", "0"),
+            MockResponse::json(200, items_page(0, 60, 65)),
+        )
+        .route_query(
+            "GET",
+            "/Items",
+            QueryMatch::param("startIndex", "60"),
+            MockResponse::json(200, items_page(60, 5, 65)),
+        );
+
+    let client = authed_client_for(&server);
+    let first = client
+        .items(&user(), &ItemsQuery::in_parent("lib-1").page(0, 60))
+        .await
+        .expect("page 1");
+    assert_eq!(first.len(), 60);
+    assert_eq!(first.items[0].id.as_str(), "item-0");
+    assert!(first.has_more());
+
+    let second_query = first.next_page_query(&ItemsQuery::in_parent("lib-1").page(0, 60));
+    let second = client
+        .items(&user(), &second_query.expect("next page query"))
+        .await
+        .expect("page 2");
+    assert_eq!(second.len(), 5, "the second page is a different route");
+    assert_eq!(second.items[0].id.as_str(), "item-60");
+    assert!(!second.has_more());
+    assert_ne!(first.items[0].id, second.items[0].id);
+
+    let start_indexes: Vec<String> = server
+        .requests_to("/Items")
+        .iter()
+        .map(|request| request.query_param("startIndex").unwrap_or_default())
+        .collect();
+    assert_eq!(start_indexes, vec!["0".to_owned(), "60".to_owned()]);
+}
+
+#[tokio::test]
+async fn an_expired_token_is_reported_once_and_never_retried() {
+    let server = MockServer::start().await;
+    server.route_sequence(
+        "GET",
+        "/UserViews",
+        vec![
+            MockResponse::text(401, "token expired"),
+            MockResponse::json(200, json!({ "Items": [], "TotalRecordCount": 0 })),
+        ],
+    );
+
+    let client = authed_client_for(&server);
+    let err = client.user_views(&user()).await.expect_err("expired token");
+    assert!(err.is_auth_failure(), "{err:?}");
+    assert!(!err.is_retryable());
+    assert_eq!(
+        err.user_message(),
+        "Your session has expired. Sign in again."
+    );
+
+    // One request, not a loop: the client never re-sends a 401 with the same token. The scripted
+    // `200` is therefore still waiting, which is what makes the next call succeed.
+    assert_eq!(server.requests_to("/UserViews").len(), 1);
+
+    let libraries = client
+        .user_views(&user())
+        .await
+        .expect("the second response is a success");
+    assert!(libraries.is_empty());
+    assert_eq!(server.requests_to("/UserViews").len(), 2);
+}
+
+#[tokio::test]
+async fn a_truncated_body_is_a_connectivity_error_not_a_silent_empty_page() {
+    let server = MockServer::start().await;
+    server.route(
+        "GET",
+        "/Items",
+        MockResponse::json(200, items_page(0, 60, 65))
+            .declared_length(64 * 1024)
+            .abort_after(200),
+    );
+
+    let err = authed_client_for(&server)
+        .items(&user(), &ItemsQuery::in_parent("lib-1"))
+        .await
+        .expect_err("a short body must not be read as a page");
+    match &err {
+        ApiError::Connectivity { operation, detail } => {
+            assert_eq!(*operation, "items");
+            assert!(!detail.is_empty());
+            assert!(!detail.contains("127.0.0.1"), "{detail}");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(err.is_retryable(), "a truncated body is worth retrying");
+}
+
+#[tokio::test]
+async fn a_body_delimited_by_the_connection_close_is_decoded_normally() {
+    let server = MockServer::start().await;
+    server.route(
+        "GET",
+        "/Items",
+        MockResponse::json(200, items_page(0, 2, 2)).without_content_length(),
+    );
+
+    let page = authed_client_for(&server)
+        .items(&user(), &ItemsQuery::in_parent("lib-1"))
+        .await
+        .expect("close-delimited body");
+    assert_eq!(page.len(), 2);
+    assert_eq!(page.total_record_count, Some(2));
+}
+
+#[tokio::test]
+async fn a_foreign_redirect_is_refused_and_never_carries_the_token_off_host() {
+    let server = MockServer::start().await;
+    server.route(
+        "GET",
+        "/Items",
+        MockResponse::redirect(302, "https://evil.example.com/Items?startIndex=0"),
+    );
+
+    let err = authed_client_for(&server)
+        .items(&user(), &ItemsQuery::in_parent("lib-1"))
+        .await
+        .expect_err("a cross-host redirect must be refused");
+
+    // The redirect was not followed: exactly one request reached the configured host.
+    assert_eq!(server.request_count(), 1);
+    let attempt = server.only_request();
+    assert!(attempt
+        .header("authorization")
+        .expect("authorization")
+        .contains("Token=\"token-abc\""));
+    assert!(!attempt.query.contains("token-abc"));
+
+    // Nothing the caller can log or render repeats the token or the foreign host.
+    let rendered = format!("{err:?} {err} {}", err.user_message());
+    for forbidden in ["token-abc", "evil.example.com", "Authorization"] {
+        assert!(!rendered.contains(forbidden), "{forbidden} in {rendered}");
+    }
+    match err {
+        ApiError::Connectivity { operation, detail } => {
+            assert_eq!(operation, "items");
+            assert!(!detail.is_empty(), "the transport cause must survive");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_500_html_error_page_becomes_a_server_error_without_markup_in_the_ui() {
+    let server = MockServer::start().await;
+    server.route(
+        "GET",
+        "/Items",
+        MockResponse::html(500, "<html><body><h1>502 Bad Gateway</h1></body></html>"),
+    );
+
+    let err = authed_client_for(&server)
+        .items(&user(), &ItemsQuery::in_parent("lib-1"))
+        .await
+        .expect_err("500");
+    match &err {
+        ApiError::ServerError { status, message } => {
+            assert_eq!(*status, 500);
+            assert!(!message.contains('\n'), "the body is collapsed to one line");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    let ui = err.user_message();
+    assert!(ui.contains("server"), "{ui}");
+    assert!(!ui.contains('<'), "markup must never reach the UI: {ui}");
+    assert!(err.is_retryable());
 }
