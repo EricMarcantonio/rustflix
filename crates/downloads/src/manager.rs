@@ -41,8 +41,7 @@ use crate::path;
 use crate::redact;
 use crate::state::transition;
 use crate::transfer::{
-    transfer_with_cancel_behaviour, CancelBehaviour, DownloadRequest, TransferEvent,
-    TransferOutcome,
+    CancelBehaviour, DownloadRequest, Transfer, TransferEvent, TransferOutcome, TransferTarget,
 };
 
 /// `last_error` value written when reconciliation finds a completed job whose file vanished.
@@ -1017,16 +1016,14 @@ async fn execute(
         other => tracing::trace!(job_id = %job.id, "transfer event {other:?}"),
     };
 
-    let outcome = transfer_with_cancel_behaviour(
+    let outcome = Transfer::new(
         &inner.http,
         &request,
-        &part_path,
-        &final_path,
-        job.options.resume_policy,
-        CancelBehaviour::KeepPart,
-        on_event,
+        TransferTarget::new(&part_path, &final_path).resuming(job.options.resume_policy),
         cancel,
     )
+    .with_cancel_behaviour(CancelBehaviour::KeepPart)
+    .run(on_event)
     .await?;
 
     {
