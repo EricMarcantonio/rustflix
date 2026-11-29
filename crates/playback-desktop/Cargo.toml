@@ -1,0 +1,40 @@
+[package]
+name = "rustflix-playback-desktop"
+description = "Desktop playback engine adapters for RustFlix: libmpv behind a feature flag, plus a null engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+# Standalone workspace on purpose (issue #6): the coordinator owns the root `Cargo.toml`, so this
+# crate must build and test on its own until the workspace membership line is added.
+# The nested `[workspace]` table is what keeps the root workspace from claiming this package.
+[workspace]
+
+[features]
+default = []
+# Pulls in the `libmpv2` binding and links against a system libmpv (`brew install mpv` on macOS).
+# libmpv built with mpv's defaults is GPLv2+, which is why this is never on by default; see
+# docs/production/DECISIONS/0012-playback-licensing.md.
+libmpv = ["dep:libmpv2"]
+
+[dependencies]
+rustflix-domain = { path = "../../crates/domain" }
+rustflix-playback-core = { path = "../../crates/playback-core" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros"] }
+tracing = "0.1.44"
+
+# The only third-party dependency this crate adds. `default-features = false` drops the binding's
+# `render` module (OpenGL render API) because this adapter drives mpv as an embedded player
+# (`wid`), not as a frame source. The crate compiles without libmpv installed: the dependency is
+# only linked when the `libmpv` feature is on.
+libmpv2 = { version = "7.0.1", optional = true, default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+# Tests must build a `PlaybackSource::Remote`, which carries a `url::Url`. `url` is already a
+# workspace dependency of the root manifest; this crate only needs it in tests, so it stays a
+# dev-dependency and never enters a release build.
+url = { version = "2.5.9", features = ["serde"] }
