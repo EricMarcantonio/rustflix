@@ -1,0 +1,4 @@
+# This crate is a standalone workspace until the coordinator adds it to the root one, so cargo
+# writes its own lockfile here. The lockfile of the real workspace is the authoritative one.
+/Cargo.lock
+/target/

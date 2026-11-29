@@ -10,8 +10,8 @@ Evidence levels, used literally:
 
 | Platform | Build | Tests | Runtime | Playback | Level | Notes |
 |---|---|---|---|---|---|---|
-| macOS arm64 (dev host) | yes | local | manual, limited | **none** | E1 | primary development target; no engine yet |
-| Linux x86_64 | CI | core crates in CI | none | none | E2 | UI excluded from Linux CI (`dioxus-native` needs a GPU context) |
+| macOS arm64 (dev host) | yes | local | manual, limited | **none in the app**; engine adapter measured headless | E1 | primary development target. `crates/playback-desktop` (feature `libmpv`, off by default) compiles, links against mpv 0.42.0 and played the generated fixtures headless to EOF; nothing is presented in the app window and licensing is open (ADR-0012), so playback is still not supported |
+| Linux x86_64 | CI | core crates in CI | none | none | E2 | UI excluded from Linux CI (`dioxus-native` needs a GPU context); the playback adapter is not in the workspace yet and its `libmpv` feature is never built in CI |
 | Windows x86_64 | target installed | none | none | none | E0/E1 | cross-check not in CI |
 | Android / Android TV | no | no | no | no | E0 | not started |
 | iOS / iPadOS | no | no | no | no | E0 | not started |
