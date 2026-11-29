@@ -81,10 +81,9 @@ Added: `AppCore::series_children` / `season_episodes` with explicit bounds (20 s
 episodes per season), details screen population, and removal of unused `serde`, `serde_json`,
 `futures-util`, `bytes` dependencies from the downloads crate.
 
-**Observed flake:** `crates/downloads` has timing-sensitive transfer tests that failed once when
-the whole workspace ran under full parallel load; three consecutive scoped runs and two later
-workspace runs passed. Tracked as a flake to harden (widen timing tolerances) rather than a
-functional failure.
+**Flake, now fixed:** the `.part` bytes lost on the error path (see C5) were reported as a flake
+early on. It was a real buffered-write defect, fixed in PR #2; a separate `disk_check` test that
+measured free space twice was hardened in the same PR after it went ~25% red under the new load.
 
 ### C2 — service layer (2026-11-28)
 
@@ -124,6 +123,38 @@ Two conclusions, both acted on:
 2. The macOS CI job is **cancelled before a runner is assigned** on this private repository, so it
    can never pass. It has been removed from `ci.yml` with the rationale and a ready-to-restore
    snippet; the native UI shell is verified on the macOS development host (checkpoint C3/C4).
+
+### C6 — clean-code audits merged + CI rework (2026-11-29)
+
+Four audit branches were reviewed and merged into `main` in dependency order:
+
+```
+e6c2404  #1 app-core + domain      (refactor + 5 correctness fixes + 3 functional bugs)
+5ffcfc0  #2 downloads + playback-core (refactor + CI-discovered .part data-loss fix)
+0e811df  #3 ferrofin-api + auth + storage (refactor + request-URL leak fix)
+3637114  #4 desktop UI             (god-component split + 1 Hz poll fix)
+```
+
+Post-merge gate on `main`:
+
+```
+cargo fmt --all -- --check                                  PASS
+cargo clippy --workspace --all-targets -- -D warnings        PASS
+cargo test --workspace                                     PASS (331 tests, 0 failed)
+cargo build -p rustflix-desktop                            PASS
+```
+
+CI was rewritten at the same time (`.github/workflows/ci.yml`), following the caching pattern
+already used in `ice-booking`:
+
+- `Swatinem/rust-cache@v2` with a `shared-key`, `cache-on-failure: true`, and `save-if` limited to
+  `main` so PR runs read the cache but never rewrite it; `CARGO_INCREMENTAL=0` keeps the archive
+  small.
+- `concurrency: ci-${{ github.ref }}` with `cancel-in-progress: true` kills superseded runs.
+- Jobs split into `format + manifest policy` (seconds) and `clippy + tests (linux)` (30 min cap);
+  `rustflix-desktop` is excluded on Linux because `dioxus-native` needs a GPU-capable macOS host.
+- The macOS job is kept, but gated on `vars.ENABLE_MACOS_CI == 'true'`: this private repository is
+  not allocated GitHub-hosted macOS runners, so an unconditional job could only ever be cancelled.
 
 ## Known limitations / gaps
 
