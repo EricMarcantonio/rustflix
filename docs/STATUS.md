@@ -33,10 +33,10 @@ and passed on the recorded host — never an assumption.
 | Task | Branch | Worktree | Status | Last commit | Checks | Blockers | Next |
 |---|---|---|---|---|---|---|---|
 | Coordinator | `main` | `RustFlix/` | active | see `git log` | fmt/clippy/test green | — | integrate downloads, docs |
-| T1 UI/Foundation | `agent/ui-foundation` | `.agent-worktrees/ui-foundation` | merged (`59bb49f`) + wired to app-core on `main` | `719ee11` | 44 tests | renderer has no keyboard events | TV/focus polish |
-| T2 API/Auth | `agent/api-auth` | `.agent-worktrees/api-auth` | merged (`d25ecf1`) | `b55adf0` | 72 + 9 + 6 tests | no live Ferrofin | verify legacy routes if a 10.8 server is targeted |
-| T3 Downloads | `agent/downloads` | `.agent-worktrees/downloads` | merged (`754d4ee`) + wired into app-core/UI | `d544519` | 77 tests | — | live-server resume check |
-| T4 Playback spike | `agent/playback-spike` | `.agent-worktrees/playback-spike` | merged (docs + probes) | `f9217c3` | research only | GPL/licensing decision for libmpv; no media/display | licensing decision, then engine crate |
+| T1 UI/Foundation | `agent/ui-foundation` | `.agent-worktrees/ui-foundation` | merged (`724ea3a`) + wired to app-core on `main` | `ff04e36` | 44 tests | renderer has no keyboard events | TV/focus polish |
+| T2 API/Auth | `agent/api-auth` | `.agent-worktrees/api-auth` | merged (`3dd1bf0`) | `53fd09e` | 72 + 9 + 6 tests | no live Ferrofin | verify legacy routes if a 10.8 server is targeted |
+| T3 Downloads | `agent/downloads` | `.agent-worktrees/downloads` | merged (`1aca7a6`) + wired into app-core/UI | `6f94e58` | 77 tests | — | live-server resume check |
+| T4 Playback spike | `agent/playback-spike` | `.agent-worktrees/playback-spike` | merged (docs + probes) | `32ac700` | research only | GPL/licensing decision for libmpv; no media/display | licensing decision, then engine crate |
 
 ## Integration checkpoints
 
@@ -129,10 +129,10 @@ Two conclusions, both acted on:
 Four audit branches were reviewed and merged into `main` in dependency order:
 
 ```
-e6c2404  #1 app-core + domain      (refactor + 5 correctness fixes + 3 functional bugs)
-5ffcfc0  #2 downloads + playback-core (refactor + CI-discovered .part data-loss fix)
-0e811df  #3 ferrofin-api + auth + storage (refactor + request-URL leak fix)
-3637114  #4 desktop UI             (god-component split + 1 Hz poll fix)
+2e4ad21  #1 app-core + domain      (refactor + 5 correctness fixes + 3 functional bugs)
+bb4b4cc  #2 downloads + playback-core (refactor + CI-discovered .part data-loss fix)
+afd97a7  #3 ferrofin-api + auth + storage (refactor + request-URL leak fix)
+7567e25  #4 desktop UI             (god-component split + 1 Hz poll fix)
 ```
 
 Post-merge gate on `main`:
