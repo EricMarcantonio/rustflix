@@ -157,6 +157,22 @@ already used in `ice-booking`:
   (no macOS runner allocation). Public repositories get hosted macOS runners, so the variable is
   now enabled and the job's first public run is recorded in C7.
 
+### C7 — public repository and signed history (2026-11-29)
+
+- Repository flipped to **public** after a history scan for secrets (patterns for GitHub/cloud/
+  private keys, `API_KEY`/`password`/`token` assignments, committed `.env`/databases/media):
+  **no findings**; only RFC1918 addresses and fake `/Users/...` paths inside tests.
+- All 62 commits on `main` are **signed** with the account's registered SSH signing key
+  (`ED25519 SHA256:Aq5L+9C/XPnGq371m3McUijc+1NTkvyurJvkaUAS6aA`, title "GitHub - EricMarcantonio -
+  Signing"). History was rewritten once (`filter-branch --commit-filter 'git commit-tree -S "$@"'`)
+  and force-pushed; the checkpoint SHAs in this file were repointed to the rewritten commits.
+- Verification: `git verify-commit` over `git rev-list origin/main` → 62/62 good locally, and the
+  GitHub API reports `verified=true reason=valid` for sampled commits (head, middle, root).
+- Merged `agent/*` and `audit/*` branches were deleted from the remote so no unsigned ref remains;
+  their content is in `main`.
+- `main` now requires signed commits (`required_signatures`) with the two CI checks
+  (`format + manifest policy`, `clippy + tests (linux)`) required for pull requests.
+
 ## Known limitations / gaps
 
 - **No live Ferrofin server on this host**, so M1/M2 API behaviour is verified against the
