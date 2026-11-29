@@ -73,6 +73,9 @@ impl Default for FocusStore {
 
 impl FocusStore {
     /// Builds the store with a graph for every screen, focused on the first focusable element.
+    ///
+    /// Every variant of [`Screen`] must appear here: a screen without a graph has no focus target,
+    /// so its widgets render no focus ring and `Enter` does nothing.
     pub fn new(screen: Screen, layout: LayoutMode) -> Self {
         let screens = [
             Screen::Connect,
@@ -84,6 +87,7 @@ impl FocusStore {
             Screen::Offline,
             Screen::Settings,
             Screen::Details,
+            Screen::Player,
         ];
         let graphs = screens
             .into_iter()
@@ -290,6 +294,33 @@ mod tests {
         assert_eq!(restored.as_deref(), Some(opened_from.as_str()));
         assert_eq!(store.screen(), Screen::Home);
         assert!(store.is_focused(&opened_from));
+    }
+
+    #[test]
+    fn every_screen_has_a_focus_target() {
+        // `enter_screen` drops the previous focus, so a screen missing from `FocusStore::new`
+        // would be left with no focusable element at all and no way back into the graph.
+        let mut store = FocusStore::new(Screen::Home, LayoutMode::Desktop);
+        for screen in [
+            Screen::Connect,
+            Screen::Home,
+            Screen::Movies,
+            Screen::Series,
+            Screen::Search,
+            Screen::Downloads,
+            Screen::Offline,
+            Screen::Settings,
+            Screen::Details,
+            Screen::Player,
+        ] {
+            store.enter_screen(screen);
+            let first = focus_groups(screen)[0][0].clone();
+            assert_eq!(
+                store.current().map(str::to_owned),
+                Some(first),
+                "{screen:?} has no focus target"
+            );
+        }
     }
 
     #[test]
