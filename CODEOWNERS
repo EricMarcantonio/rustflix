@@ -1,0 +1,10 @@
+# Coordinator owns shared contracts, manifests, CI and docs.
+# Replace with a team handle once a second maintainer joins.
+*                                   @EricMarcantonio
+
+/crates/domain/                     @EricMarcantonio
+/Cargo.toml                         @EricMarcantonio
+/Cargo.lock                         @EricMarcantonio
+/.github/                           @EricMarcantonio
+/docs/                              @EricMarcantonio
+/LICENSE                            @EricMarcantonio

@@ -1,0 +1,32 @@
+name: Bug report
+description: Something is broken or misbehaves
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Do not paste tokens, passwords, private server URLs or personal media."
+  - type: input
+    id: version
+    attributes: { label: Version / commit, placeholder: "0.1.0 or commit sha" }
+    validations: { required: true }
+  - type: input
+    id: platform
+    attributes: { label: Platform, placeholder: "macOS 27.2 arm64 / Linux / Windows" }
+    validations: { required: true }
+  - type: input
+    id: server
+    attributes: { label: Server and version, placeholder: "Ferrofin v1.5.3 / Jellyfin 10.11" }
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes: { label: Steps to reproduce }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: Expected vs actual }
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (redacted)
+      description: Remove tokens, URLs with credentials and personal paths.
