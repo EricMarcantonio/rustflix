@@ -12,7 +12,8 @@ all-features = false
 # Fail on vulnerabilities. Unmaintained/unsound warnings are surfaced but do not fail the build
 # until the UI dependency stack stabilises; they are reviewed at each dependency update.
 vulnerability = "deny"
-unmaintained = "warn"
+# Surface every unmaintained dependency (warnings only; reviewed at dependency updates).
+unmaintained = "all"
 unsound = "deny"
 yanked = "deny"
 # Triaged ignores, not blanket suppression. See .cargo/audit.toml and RISK_REGISTER R14:
