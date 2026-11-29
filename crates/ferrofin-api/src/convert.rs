@@ -82,8 +82,8 @@ pub fn media_source(source: &wire::MediaSourceInfo) -> Option<MediaSource> {
     converted.supports_transcoding = source.supports_transcoding;
     converted.transcoding_url = source.transcoding_url.clone();
     // `MediaSourceInfo` has no direct-stream URL field: Jellyfin builds the static URL client
-    // side from the item id (`/Videos/{id}/stream?static=true`). The client exposes that
-    // through `FerrofinClient::stream_url`/`stream_target` rather than inventing a domain value.
+    // side from the item id (`/Videos/{id}/stream?static=true`), which
+    // `FerrofinClient::stream_target` does, rather than inventing a domain value here.
     converted.direct_stream_url = None;
     converted.streams = source
         .media_streams

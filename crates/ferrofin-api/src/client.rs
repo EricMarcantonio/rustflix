@@ -42,6 +42,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Redirect hops allowed before the chain is abandoned.
 const MAX_REDIRECTS: usize = 5;
+/// Container used for the `/Videos/{itemId}/stream.{container}` fallback when the server's
+/// `MediaSourceInfo` did not report one. Matroska plays in every engine this app ships.
+const DEFAULT_STREAM_CONTAINER: &str = "mkv";
 
 /// Result of a successful `POST /Users/AuthenticateByName`.
 ///
@@ -266,14 +269,15 @@ impl fmt::Debug for HttpRequestTarget {
 /// renders a target for a log has to redact these.
 const CREDENTIAL_QUERY_PARAMS: [&str; 4] = ["apikey", "api_key", "token", "access_token"];
 
+fn is_credential_param(key: &str) -> bool {
+    CREDENTIAL_QUERY_PARAMS
+        .iter()
+        .any(|param| key.eq_ignore_ascii_case(param))
+}
+
 /// The URL with credential query values replaced, for logging.
 fn redacted_url(url: &Url) -> String {
-    let sensitive = url.query_pairs().any(|(key, _)| {
-        CREDENTIAL_QUERY_PARAMS
-            .iter()
-            .any(|param| key.eq_ignore_ascii_case(param))
-    });
-    if !sensitive {
+    if !url.query_pairs().any(|(key, _)| is_credential_param(&key)) {
         return url.as_str().to_owned();
     }
     let mut redacted = url.clone();
@@ -281,10 +285,7 @@ fn redacted_url(url: &Url) -> String {
         .query_pairs_mut()
         .clear()
         .extend_pairs(url.query_pairs().map(|(key, value)| {
-            if CREDENTIAL_QUERY_PARAMS
-                .iter()
-                .any(|param| key.eq_ignore_ascii_case(param))
-            {
+            if is_credential_param(&key) {
                 (key, std::borrow::Cow::Borrowed("redacted"))
             } else {
                 (key, value)
@@ -598,12 +599,9 @@ impl FerrofinClient {
         } else {
             "remove favourite"
         };
-        let request = if favorite {
-            self.http.post(url)
-        } else {
-            self.http.delete(url)
-        };
-        let dto: wire::UserItemDataDto = self.send_json(operation, request).await?;
+        let dto: wire::UserItemDataDto = self
+            .send_json(operation, self.post_or_delete(url, favorite))
+            .await?;
         Ok(convert::user_item_data(&dto))
     }
 
@@ -620,12 +618,9 @@ impl FerrofinClient {
         } else {
             "mark unplayed"
         };
-        let request = if played {
-            self.http.post(url)
-        } else {
-            self.http.delete(url)
-        };
-        let dto: wire::UserItemDataDto = self.send_json(operation, request).await?;
+        let dto: wire::UserItemDataDto = self
+            .send_json(operation, self.post_or_delete(url, played))
+            .await?;
         Ok(convert::user_item_data(&dto))
     }
 
@@ -690,11 +685,12 @@ impl FerrofinClient {
     /// `POST /Sessions/Playing/Stopped`.
     pub async fn report_playback_stopped(&self, report: &PlaybackReport) -> Result<(), ApiError> {
         let url = endpoints::sessions_stopped(&self.base)?;
+        let fields = report.common_fields();
         let body = wire::PlaybackStopInfo {
             item_id: report.item_id.to_string(),
-            media_source_id: report.media_source_id.clone(),
-            play_session_id: report.play_session_id.clone(),
-            position_ticks: Some(report.position_ticks),
+            media_source_id: fields.media_source_id,
+            play_session_id: fields.play_session_id,
+            position_ticks: fields.position_ticks,
             failed: Some(false),
         };
         self.post_empty("playback stop", url, &body).await
@@ -728,35 +724,38 @@ impl FerrofinClient {
         play_session_id: Option<&str>,
     ) -> Result<HttpRequestTarget, ApiError> {
         if mode == PlaybackMode::DirectPlay {
-            let mut pairs = vec![
-                ("static".to_owned(), "true".to_owned()),
-                ("mediaSourceId".to_owned(), source.id.clone()),
-            ];
-            if let Some(session) = play_session_id {
-                pairs.push(("playSessionId".to_owned(), session.to_owned()));
-            }
+            let mut pairs = vec![("static".to_owned(), "true".to_owned())];
+            pairs.extend(source_pairs(source, play_session_id));
             let url = endpoints::video_stream(&self.base, item_id, &pairs)?;
             return Ok(self.target(url));
         }
 
         if let Some(transcoding_url) = source.transcoding_url.as_deref() {
-            let url = self
-                .base
-                .join(transcoding_url)
-                .or_else(|_| Url::parse(transcoding_url))
-                .map_err(|err| ApiError::InvalidBaseUrl {
-                    reason: format!("unusable transcoding URL: {err}"),
-                })?;
-            return Ok(self.target(url));
+            return Ok(self.target(self.resolve_url(transcoding_url)?));
         }
 
-        let mut pairs = vec![("mediaSourceId".to_owned(), source.id.clone())];
-        if let Some(session) = play_session_id {
-            pairs.push(("playSessionId".to_owned(), session.to_owned()));
-        }
-        let container = source.container.as_deref().unwrap_or("mkv");
-        let url = endpoints::video_stream_container(&self.base, item_id, container, &pairs)?;
+        let container = source
+            .container
+            .as_deref()
+            .unwrap_or(DEFAULT_STREAM_CONTAINER);
+        let url = endpoints::video_stream_container(
+            &self.base,
+            item_id,
+            container,
+            &source_pairs(source, play_session_id),
+        )?;
         Ok(self.target(url))
+    }
+
+    /// Resolves a server-supplied URL (usually root-relative, such as a `TranscodingUrl`)
+    /// against this client's base URL, falling back to parsing it as absolute.
+    fn resolve_url(&self, raw: &str) -> Result<Url, ApiError> {
+        self.base
+            .join(raw)
+            .or_else(|_| Url::parse(raw))
+            .map_err(|err| ApiError::InvalidBaseUrl {
+                reason: format!("unusable transcoding URL: {err}"),
+            })
     }
 
     /// Builds an artwork URL against this client's server.
@@ -779,6 +778,16 @@ impl FerrofinClient {
     // Transport
     // ---------------------------------------------------------------------------------------
 
+    /// `POST` when `enabled`, `DELETE` otherwise: the two endpoints that toggle a flag by verb
+    /// (`/UserFavoriteItems/{id}`, `/UserPlayedItems/{id}`) send no body either way.
+    fn post_or_delete(&self, url: Url, enabled: bool) -> reqwest::RequestBuilder {
+        if enabled {
+            self.http.post(url)
+        } else {
+            self.http.delete(url)
+        }
+    }
+
     async fn execute(
         &self,
         operation: &'static str,
@@ -790,10 +799,7 @@ impl FerrofinClient {
                 self.device.authorization_header(self.token.as_ref()),
             )
             .header(ACCEPT, "application/json");
-        request
-            .send()
-            .await
-            .map_err(|err| classify(operation, &err))
+        request.send().await.map_err(|err| classify(operation, err))
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -850,7 +856,7 @@ impl FerrofinClient {
         let body = response
             .text()
             .await
-            .map_err(|err| classify(operation, &err))?;
+            .map_err(|err| classify(operation, err))?;
         if !status.is_success() {
             return Err(ApiError::from_status(status.as_u16(), &path, &body));
         }
@@ -861,21 +867,26 @@ impl FerrofinClient {
 /// Maps a `reqwest` failure onto the API error enum. `reqwest` is the only crate that knows
 /// whether a timeout, a connect failure or a body error happened, so this is the only place
 /// that inspects it.
-fn classify(operation: &'static str, err: &reqwest::Error) -> ApiError {
+///
+/// The URL is stripped before the text is kept. `reqwest` embeds the full request URL — query
+/// string included — in its `Display`, so a search term would otherwise end up in
+/// [`ApiError::Connectivity`] and, through it, in a log line. Only operation names and the
+/// transport cause are kept.
+fn classify(operation: &'static str, err: reqwest::Error) -> ApiError {
     if err.is_timeout() {
         return ApiError::Timeout { operation };
     }
     ApiError::Connectivity {
         operation,
-        detail: crate::error::sanitise(&describe(err)),
+        detail: crate::error::sanitise(&describe(err.without_url())),
     }
 }
 
-/// `reqwest`'s `Display` already avoids headers; the URL inside it never contains a token
-/// because this client never puts one in a URL.
-fn describe(err: &reqwest::Error) -> String {
+/// `reqwest`'s `Display` plus its cause chain, with the request URL already removed by
+/// [`classify`].
+fn describe(err: reqwest::Error) -> String {
     let mut text = err.to_string();
-    let mut source = std::error::Error::source(err);
+    let mut source = std::error::Error::source(&err);
     while let Some(cause) = source {
         text.push_str(": ");
         text.push_str(&cause.to_string());
@@ -895,6 +906,16 @@ fn redirect_policy(host: String) -> reqwest::redirect::Policy {
             _ => attempt.error("refusing a redirect to another host"),
         }
     })
+}
+
+/// The query pairs every stream route needs: which rendition, and (when known) which play
+/// session the server should attribute the read to.
+fn source_pairs(source: &MediaSource, play_session_id: Option<&str>) -> Vec<(String, String)> {
+    let mut pairs = vec![("mediaSourceId".to_owned(), source.id.clone())];
+    if let Some(session) = play_session_id {
+        pairs.push(("playSessionId".to_owned(), session.to_owned()));
+    }
+    pairs
 }
 
 fn play_method_name(mode: PlaybackMode) -> String {

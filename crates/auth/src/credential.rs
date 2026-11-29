@@ -38,13 +38,18 @@ const FILE_MODE: u32 = 0o600;
 
 /// One stored sign-in.
 ///
+/// The token field is private on purpose: the file on disk needs it, but no other code should be
+/// able to format or clone it directly. It is reachable only through [`Self::token`], which
+/// returns the [`ApiToken`] newtype whose `Debug` is redacted and whose value needs an explicit
+/// `expose_secret()` — the same barrier the rest of the crate relies on.
+///
 /// `Debug` is redacted: only the profile id, the user and the timestamp are printed.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredCredential {
     /// Profile this token belongs to; duplicated inside the file so a mis-named file is caught.
     pub server_id: ServerId,
     /// The access token. Serialised only into the `0600` file.
-    pub access_token: String,
+    access_token: String,
     pub user_id: String,
     pub user_name: String,
     /// Server-reported id, useful for diagnostics.
@@ -314,6 +319,11 @@ mod tests {
         let path = store.credential_path(server_id);
         assert!(path.starts_with(dir.path().join("credentials")));
         assert!(path.exists());
+        // The file is the one place the token is written. Its JSON keeps the field names this
+        // crate has always used, so a private field is still persisted and an older file stays
+        // readable.
+        let raw = fs::read_to_string(&path).expect("read credential file");
+        assert!(raw.contains("\"access_token\":\"token-abc\""), "{raw}");
 
         let loaded = store.load(server_id).expect("load").expect("some");
         assert_eq!(loaded.access_token, "token-abc");

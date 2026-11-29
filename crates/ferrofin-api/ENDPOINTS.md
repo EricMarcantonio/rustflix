@@ -97,7 +97,7 @@ in any contract and every server that serves the legacy item paths serves this o
 | `404` | `NotFound { path }` | Path only, never the query, so a search term cannot leak into a log. |
 | `5xx` | `ServerError { status, message }` | Message = first 200 chars of the body, control characters stripped. |
 | any other non-2xx | `Http { status, detail }` | |
-| connect/body failure | `Connectivity { operation, detail }` | Includes refused redirects. |
+| connect/body failure | `Connectivity { operation, detail }` | Includes refused redirects. The text is `reqwest`'s message with the request URL stripped (`Error::without_url`), so a query string cannot reach the detail. |
 | client timeout | `Timeout { operation }` | Client-level timeouts: 15 s connect, 30 s total (overridable for tests). |
 | unparsable success body | `Decode { context, detail }` | The serde error only — never the body, which may contain an `AccessToken`. |
 
@@ -112,7 +112,10 @@ in any contract and every server that serves the legacy item paths serves this o
   fragment, trailing `/` enforced), so `/jellyfin/` style prefixes keep working.
 * No `unwrap`/`expect` on any I/O or JSON path in this crate.
 * No `tracing` call logs a URL, a header or a body; the only strings that can reach a log are
-  operation names, status codes and the sanitised server message.
+  operation names, status codes and the sanitised server message. Transport errors are rendered
+  with `reqwest::Error::without_url`, so not even the request URL — and therefore no query
+  parameter — is kept in `ApiError::Connectivity` (covered by
+  `transport_error_details_do_not_carry_the_request_url`).
 
 ## Open points for the coordinator (contract observations, not changes)
 
