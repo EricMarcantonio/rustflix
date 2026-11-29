@@ -10,7 +10,7 @@ every user intent leaves the UI as an `EventHandler` callback so `app-core` can 
 ## Run it
 
 ```sh
-CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/Users/eric/Developer/RustFlix/target \
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=$PWD/target \
   cargo run -p rustflix-desktop
 ```
 
@@ -21,9 +21,9 @@ Window: title `RustFlix`, 1440 × 900 logical pixels (`app::WINDOW_TITLE`, `app:
 Checks used by this task:
 
 ```sh
-CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/Users/eric/Developer/RustFlix/target cargo check  -p rustflix-desktop
-CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/Users/eric/Developer/RustFlix/target cargo test   -p rustflix-desktop
-CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/Users/eric/Developer/RustFlix/target cargo clippy -p rustflix-desktop --all-targets -- -D warnings
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=$PWD/target cargo check  -p rustflix-desktop
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=$PWD/target cargo test   -p rustflix-desktop
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=$PWD/target cargo clippy -p rustflix-desktop --all-targets -- -D warnings
 cargo fmt -p rustflix-desktop -- --check
 ```
 

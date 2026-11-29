@@ -12,7 +12,7 @@ and passed on the recorded host — never an assumption.
 | Git / gh | git 2.54.0; gh 2.104.0, authenticated as `EricMarcantonio` (SSH key agent unusable → HTTPS via `gh auth setup-git`) |
 | Free disk | ~51 GiB |
 | Build policy | `CARGO_BUILD_JOBS=2`, `.cargo/config.toml` jobs = 2, one heavy build at a time, shared `target/` across worktrees |
-| Repo | private `github.com/EricMarcantonio/rustflix`, default branch `main` |
+| Repo | **public** `github.com/EricMarcantonio/rustflix` (changed from private on 2026-11-29), default branch `main` |
 | Worktrees | `RustFlix/.agent-worktrees/{ui-foundation,api-auth,downloads,playback-spike}` |
 
 ## Milestone ledger
@@ -120,7 +120,7 @@ Two conclusions, both acted on:
    swallowed. Two further tests pin the retained bytes for `SizeMismatch` and `TooLarge`.
    The same checkpoint also hardened a genuinely flaky `disk_check` test (free space measured
    twice, ~25% red once the new tests added load) — disclosed as a separate commit in PR #2.
-2. The macOS CI job is **cancelled before a runner is assigned** on this private repository, so it
+2. The macOS CI job was **cancelled before a runner was assigned** while the repository was private, so it
    can never pass. It has been removed from `ci.yml` with the rationale and a ready-to-restore
    snippet; the native UI shell is verified on the macOS development host (checkpoint C3/C4).
 
@@ -153,8 +153,9 @@ already used in `ice-booking`:
 - `concurrency: ci-${{ github.ref }}` with `cancel-in-progress: true` kills superseded runs.
 - Jobs split into `format + manifest policy` (seconds) and `clippy + tests (linux)` (30 min cap);
   `rustflix-desktop` is excluded on Linux because `dioxus-native` needs a GPU-capable macOS host.
-- The macOS job is kept, but gated on `vars.ENABLE_MACOS_CI == 'true'`: this private repository is
-  not allocated GitHub-hosted macOS runners, so an unconditional job could only ever be cancelled.
+- The macOS job is gated on `vars.ENABLE_MACOS_CI`; it was disabled while the repository was private
+  (no macOS runner allocation). Public repositories get hosted macOS runners, so the variable is
+  now enabled and the job's first public run is recorded in C7.
 
 ## Known limitations / gaps
 
