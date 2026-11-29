@@ -30,7 +30,7 @@ pub fn settings(
     let page_style = format!(
         "display:flex;flex-direction:column;gap:{gap};padding:{padding};",
         gap = theme::space(4),
-        padding = theme::scale_px(24, layout),
+        padding = theme::scale_px(theme::PAGE_PADDING_PX, layout),
     );
     let title_style = theme::text(theme::FS_TITLE, theme::FW_SEMIBOLD, theme::TEXT_PRIMARY);
     let section_style = format!(
@@ -44,6 +44,8 @@ pub fn settings(
     );
     let heading_style = theme::text(theme::FS_HEADING, theme::FW_SEMIBOLD, theme::TEXT_PRIMARY);
     let body_style = theme::text(theme::FS_SMALL, theme::FW_REGULAR, theme::TEXT_SECONDARY);
+    let inline_row_style = theme::inline_row();
+    let back_row_style = format!("display:flex;flex-direction:row;gap:{};", theme::space(2));
     let note_style = theme::text(theme::FS_CAPTION, theme::FW_REGULAR, theme::TEXT_TERTIARY);
     let control_base = theme::ghost_button();
     let control = |index: usize| {
@@ -77,7 +79,7 @@ pub fn settings(
 
             section { style: "{section_style}",
                 h2 { style: "{heading_style}", "{SECTIONS[1]}" }
-                label { style: "display:flex;flex-direction:row;align-items:center;gap:8px;",
+                label { style: "{inline_row_style}",
                     input {
                         style: "{control(1)}",
                         r#type: "checkbox",
@@ -93,7 +95,7 @@ pub fn settings(
 
             section { style: "{section_style}",
                 h2 { style: "{heading_style}", "{SECTIONS[2]}" }
-                div { style: "display:flex;flex-direction:row;align-items:center;gap:8px;",
+                div { style: "{inline_row_style}",
                     span { style: "{body_style}", "Subtitle size" }
                     button {
                         style: "{control(2)}",
@@ -113,7 +115,7 @@ pub fn settings(
 
             section { style: "{section_style}",
                 h2 { style: "{heading_style}", "{SECTIONS[3]}" }
-                label { style: "display:flex;flex-direction:row;align-items:center;gap:8px;",
+                label { style: "{inline_row_style}",
                     input {
                         style: "{control(3)}",
                         r#type: "checkbox",
@@ -135,7 +137,7 @@ pub fn settings(
                 button { style: "{control(4)}", "Clear artwork cache" }
             }
 
-            div { style: "display:flex;flex-direction:row;gap:8px;",
+            div { style: "{back_row_style}",
                 button {
                     style: "{back_style}",
                     onclick: move |_| on_back.call(()),

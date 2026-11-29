@@ -26,17 +26,18 @@ pub fn downloads(
     on_action: EventHandler<(JobId, DownloadAction)>,
     #[props(default)] on_open_offline: EventHandler<()>,
 ) -> Element {
-    let mut pending_remove = use_signal(|| Option::<JobId>::None);
-    let mut pending_name = use_signal(String::new);
+    // A remove that is waiting for confirmation, with the row name shown in the dialog: one
+    // signal so the id and the name can never disagree.
+    let mut pending_remove = use_signal(|| Option::<(JobId, String)>::None);
 
     let storage_line = data.storage_line();
-    let usage_fraction = data.usage_fraction().unwrap_or(0.0);
+    let fraction = data.usage_fraction().unwrap_or(0.0);
     let jobs = data.jobs;
 
     let page_style = format!(
         "display:flex;flex-direction:column;gap:{gap};padding:{padding};",
         gap = theme::space(4),
-        padding = theme::scale_px(24, layout),
+        padding = theme::scale_px(theme::PAGE_PADDING_PX, layout),
     );
     let title_style = theme::text(theme::FS_TITLE, theme::FW_SEMIBOLD, theme::TEXT_PRIMARY);
     let storage_style = theme::text(theme::FS_SMALL, theme::FW_REGULAR, theme::TEXT_SECONDARY);
@@ -46,7 +47,6 @@ pub fn downloads(
         theme::space(4)
     );
     let offline_style = theme::ghost_button();
-    let fraction = usage_fraction;
 
     let body = match jobs {
         Loadable::Loading => {
@@ -73,8 +73,7 @@ pub fn downloads(
                                 layout,
                                 on_action: move |(job_id, action): (JobId, DownloadAction)| {
                                     if action == DownloadAction::Remove {
-                                        pending_name.set(row_name.clone());
-                                        pending_remove.set(Some(job_id));
+                                        pending_remove.set(Some((job_id, row_name.clone())));
                                     } else {
                                         on_action.call((job_id, action));
                                     }
@@ -87,8 +86,7 @@ pub fn downloads(
         },
     };
 
-    let remove_name = pending_name();
-    let dialog_element = pending_remove().map(|_job_id| {
+    let dialog_element = pending_remove().map(|(job_id, name)| {
         rsx! {
             crate::components::dialog::dialog {
                 open: true,
@@ -96,16 +94,14 @@ pub fn downloads(
                 confirm_label: Some("Remove".to_owned()),
                 on_dismiss: move |_| pending_remove.set(None),
                 on_confirm: move |_| {
-                    if let Some(job_id) = pending_remove() {
-                        on_action.call((job_id, DownloadAction::Remove));
-                    }
+                    on_action.call((job_id, DownloadAction::Remove));
                     pending_remove.set(None);
                 },
                 span { style: "{confirm_style}",
                     "Removing a download deletes its file from the download directory."
                 }
-                if !remove_name.is_empty() {
-                    span { style: "{confirm_style}", "{remove_name}" }
+                if !name.is_empty() {
+                    span { style: "{confirm_style}", "{name}" }
                 }
             }
         }

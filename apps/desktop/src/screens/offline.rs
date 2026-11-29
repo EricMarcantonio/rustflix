@@ -30,7 +30,7 @@ pub fn offline(
     let page_style = format!(
         "display:flex;flex-direction:column;gap:{gap};padding:{padding};",
         gap = theme::space(4),
-        padding = theme::scale_px(24, layout),
+        padding = theme::scale_px(theme::PAGE_PADDING_PX, layout),
     );
     let title_style = theme::text(theme::FS_TITLE, theme::FW_SEMIBOLD, theme::TEXT_PRIMARY);
     let meta_style = theme::text(theme::FS_SMALL, theme::FW_REGULAR, theme::TEXT_SECONDARY);

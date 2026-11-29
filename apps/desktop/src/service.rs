@@ -515,13 +515,10 @@ fn library_matches(collection_type: Option<&str>, kind: MediaKind) -> bool {
 
 /// Home sections → the screen's independent rows.
 pub fn home_data(sections: &HomeSections) -> HomeData {
-    let hero = sections
-        .hero
-        .clone()
-        .map_or(Loadable::Ready(None), |item| Loadable::Ready(Some(item)));
+    let hero = Loadable::Ready(sections.hero.clone());
     let rows = vec![
         RowState {
-            id: "continue",
+            id: crate::data::CONTINUE_WATCHING_ROW_ID,
             title: "Continue Watching",
             state: section_state(&sections.continue_watching),
         },

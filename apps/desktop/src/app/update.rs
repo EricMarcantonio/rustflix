@@ -21,7 +21,7 @@ pub(super) fn apply_update(mut ui: UiContext, service_update: ServiceUpdate) {
                 current.user_label = user;
             }
             ui.connect_status.set(Loadable::Ready(()));
-            navigate_to(ui, Screen::Home);
+            navigate_to(ui, Screen::after_connect());
         }
         ServiceUpdate::ConnectFailed(message) => {
             ui.connect_status.set(Loadable::failed(message.clone()));

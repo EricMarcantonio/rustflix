@@ -134,10 +134,11 @@ pub(super) fn offline_view(ui: UiContext, service: Service) -> Element {
 
 /// Settings screen. Every control is presentational, so it only needs the back callback.
 pub(super) fn settings_view(ui: UiContext) -> Element {
+    let snapshot = (ui.snapshot)();
     rsx! {
         crate::screens::settings::settings {
-            server_label: (ui.snapshot)().server_label.clone(),
-            user_label: (ui.snapshot)().user_label.clone(),
+            server_label: snapshot.server_label,
+            user_label: snapshot.user_label,
             focus_id: ui.focus_id(),
             layout: ui.layout(),
             on_back: move |_| go_back(ui),

@@ -50,7 +50,7 @@ pub fn details(
     let page_style = format!(
         "display:flex;flex-direction:column;gap:{gap};padding:{padding};",
         gap = theme::space(5),
-        padding = theme::scale_px(24, layout),
+        padding = theme::scale_px(theme::PAGE_PADDING_PX, layout),
     );
     let header_style = format!(
         "display:flex;flex-direction:row;gap:{gap};align-items:flex-start;",

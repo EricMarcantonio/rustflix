@@ -114,7 +114,7 @@ pub fn playback(
     let page_style = format!(
         "display:flex;flex-direction:column;gap:{gap};padding:{padding};flex:1 1 auto;",
         gap = theme::space(4),
-        padding = theme::scale_px(24, layout),
+        padding = theme::scale_px(theme::PAGE_PADDING_PX, layout),
     );
     let surface_style = format!(
         "display:flex;flex-direction:column;align-items:center;justify-content:center;\

@@ -7,7 +7,7 @@ use rustflix_domain::ItemId;
 use crate::components::empty_state::empty_state;
 use crate::components::error_state::error_state;
 use crate::components::media_row::media_row;
-use crate::data::{HomeData, Loadable};
+use crate::data::{HomeData, Loadable, CONTINUE_WATCHING_ROW_ID};
 use crate::theme;
 
 /// Height of the hero skeleton while the featured item loads.
@@ -69,7 +69,7 @@ pub fn home(
                     state: row.state,
                     focus_id: focus_id.clone(),
                     layout,
-                    show_progress: row.id == "continue",
+                    show_progress: row.id == CONTINUE_WATCHING_ROW_ID,
                     on_select,
                     on_retry,
                 }
