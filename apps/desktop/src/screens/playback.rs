@@ -10,6 +10,9 @@ use rustflix_domain::input::LayoutMode;
 use crate::focus::ids;
 use crate::theme;
 
+/// Step applied by the ±10 s transport buttons, in 100 ns ticks.
+pub const SEEK_STEP_TICKS: i64 = 10 * rustflix_domain::time::TICKS_PER_SECOND;
+
 /// Everything the playback screen renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackView {
@@ -152,7 +155,7 @@ pub fn playback(
             div { style: "{bar_style}",
                 button {
                     style: "{transport_button(focused(\"seek_back\"))}",
-                    onclick: move |_| on_seek_back.call(-10 * 10_000_000),
+                    onclick: move |_| on_seek_back.call(-SEEK_STEP_TICKS),
                     "−10s"
                 }
                 button {
@@ -162,7 +165,7 @@ pub fn playback(
                 }
                 button {
                     style: "{transport_button(focused(\"seek_forward\"))}",
-                    onclick: move |_| on_seek_forward.call(10 * 10_000_000),
+                    onclick: move |_| on_seek_forward.call(SEEK_STEP_TICKS),
                     "+10s"
                 }
                 button {
