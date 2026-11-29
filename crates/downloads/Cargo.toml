@@ -20,3 +20,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Test-only. The query-aware mock HTTP server lives in `rustflix_ferrofin_api::testing`; reusing it
+# keeps one documented harness (method + path + query routing, sequences, fault injection) instead
+# of a second, divergent copy in this crate. It adds no runtime dependency: `testing` is a feature
+# only this crate's dev graph enables.
+rustflix-ferrofin-api = { workspace = true, features = ["testing"] }

@@ -4937,6 +4937,7 @@ version = "0.1.0"
 dependencies = [
  "reqwest 0.13.5",
  "rustflix-domain",
+ "rustflix-ferrofin-api",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
