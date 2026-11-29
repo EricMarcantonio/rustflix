@@ -29,7 +29,7 @@ use crate::focus::FocusStore;
 use crate::nav::{nav_bar, NavState, Screen};
 use crate::routing::item_by_id;
 use crate::screens::playback::PlaybackView;
-use crate::service::Service;
+use crate::service::{Service, ServiceRequest};
 use crate::theme;
 
 mod keys;
@@ -48,13 +48,62 @@ pub const KEYBOARD_HINT: &str = "Arrow keys move focus · Enter selects · Esc g
 /// Toast text for a focus id that no longer resolves to an item (stale card, refreshed library).
 const MISSING_ITEM: &str = "That item is no longer available.";
 
-/// How often the update pump drains the service channel.
+/// How often the update pump wakes to drain the service channel.
 ///
 /// The pump polls because `app-core` exposes no UI-facing event stream yet. Ten drains per second
 /// costs a mutex acquisition and an empty `try_recv` each time, and is imperceptible next to the
-/// network latency the updates report on. Replace the loop with a subscription when `app-core`
-/// grows one.
+/// network latency the updates report on. Draining is not the same thing as polling the service:
+/// most of these wakes carry nothing, and the request that makes the service produce anything on
+/// its own is [`PollClock`]'s, once per [`PLAYBACK_POLL_INTERVAL`]. Replace the loop with a
+/// subscription when `app-core` grows one.
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How often the pump asks the service for the state that nothing else pushes.
+///
+/// Playback progress, the download queue and the drained download events have no other source:
+/// without `ServiceRequest::PollStatus` no `ServiceUpdate::PlaybackState` is ever produced, so the
+/// player screen cannot open and the queue and offline panels keep their first snapshot forever.
+///
+/// One second: the coarsest rate at which a position readout still looks live (the seek step is ten
+/// seconds), and a tenth of the drain rate, so most wakes carry no request at all. Each poll costs
+/// one channel send, one `playback_snapshot()` read and one queue snapshot — against a service
+/// thread that is otherwise idle. Drop it to a subscription when `app-core` grows an event stream.
+const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Decides when the drain loop owes the service a `PollStatus`.
+///
+/// The loop wakes every [`SERVICE_POLL_INTERVAL`] so updates arrive promptly, but only one wake in
+/// ten should ask the service for anything. Holding that decision in a counter rather than in
+/// `tokio::time::interval` keeps the cadence a pure function of the tick length, so it is testable
+/// without a runtime, a timer or a renderer.
+#[derive(Debug)]
+struct PollClock {
+    /// Time accumulated since the last wake that was due.
+    since_poll: Duration,
+}
+
+impl PollClock {
+    /// A clock that is not due yet: the first poll happens one interval after the pump starts.
+    const fn new() -> Self {
+        Self {
+            since_poll: Duration::ZERO,
+        }
+    }
+
+    /// Records one wake-up of `tick` and reports whether a poll is now due.
+    ///
+    /// A wake that does not reach the interval only accumulates. Draining is the common case and
+    /// must not count as a poll that was sent, or the pump would poll on every tick.
+    fn tick(&mut self, tick: Duration) -> bool {
+        self.since_poll += tick;
+        if self.since_poll < PLAYBACK_POLL_INTERVAL {
+            return false;
+        }
+        // Subtract rather than reset, so a loop that wakes late cannot drift the cadence.
+        self.since_poll = self.since_poll.saturating_sub(PLAYBACK_POLL_INTERVAL);
+        true
+    }
+}
 
 /// The signals every view, key handler and update handler shares.
 ///
@@ -172,14 +221,19 @@ pub fn App() -> Element {
         focus,
     };
 
-    // Drain service updates without blocking the render thread.
+    // Drain service updates without blocking the render thread, and ask the service for the state
+    // nothing pushes (see `PLAYBACK_POLL_INTERVAL`).
     let pump_service = service.clone();
     use_future(move || {
         let service = pump_service.clone();
         async move {
+            let mut poll = PollClock::new();
             loop {
                 for service_update in service.drain() {
                     update::apply_update(ui, service_update);
+                }
+                if poll.tick(SERVICE_POLL_INTERVAL) {
+                    service.send(ServiceRequest::PollStatus);
                 }
                 tokio::time::sleep(SERVICE_POLL_INTERVAL).await;
             }
@@ -282,5 +336,56 @@ mod tests {
         // The pump must stay responsive without spinning: between one and fifty drains a second.
         assert!(SERVICE_POLL_INTERVAL >= Duration::from_millis(20));
         assert!(SERVICE_POLL_INTERVAL <= Duration::from_millis(500));
+    }
+
+    /// Wakes per playback poll, from the two documented constants rather than from a literal.
+    fn ticks_per_poll() -> u32 {
+        let ticks = PLAYBACK_POLL_INTERVAL.as_millis() / SERVICE_POLL_INTERVAL.as_millis();
+        assert!(ticks > 0, "the playback poll must be slower than a drain");
+        u32::try_from(ticks).expect("a sane poll interval fits in u32")
+    }
+
+    #[test]
+    fn the_poll_clock_is_silent_until_one_playback_poll_interval_has_passed() {
+        let mut clock = PollClock::new();
+        let per_poll = ticks_per_poll();
+
+        // One tick short of the interval: every drain in between must stay silent.
+        for tick in 0..per_poll - 1 {
+            assert!(
+                !clock.tick(SERVICE_POLL_INTERVAL),
+                "the clock asked for a poll after {tick} of {per_poll} ticks"
+            );
+        }
+        // And the tick that reaches the interval must ask for exactly one.
+        assert!(
+            clock.tick(SERVICE_POLL_INTERVAL),
+            "the poll never became due"
+        );
+    }
+
+    #[test]
+    fn a_drain_only_tick_does_not_count_as_a_sent_poll() {
+        let mut clock = PollClock::new();
+        let per_poll = ticks_per_poll();
+
+        // Draining is the common case and must only accumulate: if a drain-only tick reset the
+        // countdown, the pump would reach its interval and then restart it forever.
+        for _ in 0..per_poll - 1 {
+            clock.tick(SERVICE_POLL_INTERVAL);
+        }
+        assert!(clock.tick(SERVICE_POLL_INTERVAL));
+
+        // The poll just sent restarts the countdown instead of firing again on the next wake.
+        assert!(
+            !clock.tick(SERVICE_POLL_INTERVAL),
+            "one poll was counted twice"
+        );
+    }
+
+    #[test]
+    fn the_playback_poll_runs_at_about_one_hertz() {
+        assert_eq!(PLAYBACK_POLL_INTERVAL, Duration::from_secs(1));
+        assert!(PLAYBACK_POLL_INTERVAL > SERVICE_POLL_INTERVAL);
     }
 }
