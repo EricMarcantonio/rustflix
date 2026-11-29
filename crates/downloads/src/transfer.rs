@@ -310,17 +310,8 @@ impl<'a> Transfer<'a> {
         let mut throttle = ProgressThrottle::default();
         let mut written: u64 = 0;
 
-        loop {
-            let chunk = tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => return Err(DownloadError::Cancelled),
-                chunk = response.chunk() => chunk.map_err(|source| DownloadError::Http {
-                    url: self.redacted_url.clone(),
-                    source,
-                })?,
-            };
-
-            let Some(chunk) = chunk else { break };
+        while let Some(chunk) = self.next_chunk(response).await? {
+            let chunk = chunk.as_ref();
             if chunk.is_empty() {
                 continue;
             }
@@ -336,7 +327,7 @@ impl<'a> Transfer<'a> {
                 }
             }
 
-            file.write_all(&chunk)
+            file.write_all(chunk)
                 .await
                 .map_err(|error| DownloadError::io(context.part_path, error))?;
 
@@ -366,6 +357,24 @@ impl<'a> Transfer<'a> {
         )));
 
         Ok(())
+    }
+
+    /// Waits for the next body chunk, or `None` once the body ended.
+    ///
+    /// Cancellation wins over an already-available chunk (`biased`), so a paused download stops
+    /// between chunks instead of after the next one.
+    async fn next_chunk(
+        &self,
+        response: &mut Response,
+    ) -> Result<Option<impl AsRef<[u8]>>, DownloadError> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(DownloadError::Cancelled),
+            chunk = response.chunk() => chunk.map_err(|source| DownloadError::Http {
+                url: self.redacted_url.clone(),
+                source,
+            }),
+        }
     }
 
     /// Verifies the on-disk length and renames the `.part` file into place.
