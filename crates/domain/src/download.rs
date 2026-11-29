@@ -232,15 +232,12 @@ pub struct OfflineMediaItem {
 }
 
 impl OfflineMediaItem {
+    /// Season/episode label such as `S1E4`, when the item carries index numbers.
     pub fn episode_label(&self) -> Option<String> {
-        match (self.parent_index_number, self.index_number) {
-            (Some(season), Some(episode)) => Some(format!("S{season}E{episode}")),
-            (None, Some(episode)) => Some(format!("E{episode}")),
-            (Some(season), None) => Some(format!("S{season}")),
-            (None, None) => None,
-        }
+        crate::media::format_episode_label(self.parent_index_number, self.index_number)
     }
 
+    /// Card title: `Series S1E4 — Pilot` for episodes of a named series, the plain name otherwise.
     pub fn display_name(&self) -> String {
         match (&self.series_name, self.episode_label()) {
             (Some(series), Some(label)) => format!("{series} {label} — {}", self.name),
@@ -366,5 +363,85 @@ mod tests {
         };
         assert_eq!(item.episode_label().as_deref(), Some("S1E2"));
         assert_eq!(item.display_name(), "Show S1E2 — Pilot");
+    }
+
+    #[test]
+    fn offline_items_without_series_context_show_their_name() {
+        let mut item = offline_item_fixture();
+        assert_eq!(item.display_name(), "Pilot");
+
+        // Index numbers alone still produce a label, even without a series name.
+        item.index_number = Some(2);
+        item.parent_index_number = Some(1);
+        assert_eq!(item.episode_label().as_deref(), Some("S1E2"));
+        assert_eq!(item.display_name(), "Pilot");
+        assert_eq!(
+            OfflineMediaItem::episode_label(&item).as_deref(),
+            Some("S1E2")
+        );
+    }
+
+    #[test]
+    fn states_expose_a_label_for_every_variant() {
+        for (state, label) in [
+            (DownloadState::Queued, "Queued"),
+            (DownloadState::Downloading, "Downloading"),
+            (DownloadState::Paused, "Paused"),
+            (DownloadState::Completed, "Downloaded"),
+            (DownloadState::Failed, "Failed"),
+            (DownloadState::Cancelled, "Cancelled"),
+        ] {
+            assert_eq!(state.label(), label);
+        }
+    }
+
+    #[test]
+    fn queued_jobs_start_empty_and_original_file_is_the_default_source() {
+        let job = DownloadJob::queued(
+            ServerId::new(),
+            ItemId::new("item"),
+            "Movie",
+            MediaKind::Movie,
+            options(),
+            7,
+        );
+        assert_eq!(job.state, DownloadState::Queued);
+        assert_eq!(job.progress, DownloadProgress::default());
+        assert_eq!(job.attempts, 0);
+        assert_eq!(job.last_error, None);
+        assert_eq!(job.partial_path, None);
+        assert_eq!(job.created_at_unix, 7);
+        assert_eq!(job.updated_at_unix, 7);
+        assert!(job.options.source.is_original());
+        assert_eq!(job.dedupe_key().2, "original:default");
+    }
+
+    #[test]
+    fn default_options_keep_a_free_space_margin() {
+        let defaults = DownloadOptions::default();
+        assert_eq!(defaults.max_concurrent, 1);
+        assert_eq!(defaults.min_free_bytes, 512 * 1024 * 1024);
+        assert_eq!(defaults.resume_policy, ResumePolicy::ResumeIfPossible);
+        assert!(defaults.source.is_original());
+    }
+
+    fn offline_item_fixture() -> OfflineMediaItem {
+        OfflineMediaItem {
+            item_id: ItemId::new("e"),
+            server_id: ServerId::new(),
+            name: "Pilot".into(),
+            kind: MediaKind::Episode,
+            series_name: None,
+            season_name: None,
+            index_number: None,
+            parent_index_number: None,
+            production_year: Some(2020),
+            run_time_ticks: Some(0),
+            file_path: PathBuf::from("/tmp/x.mkv"),
+            size_bytes: 10,
+            container: Some("mkv".into()),
+            downloaded_at_unix: 0,
+            resume_position_ticks: 0,
+        }
     }
 }

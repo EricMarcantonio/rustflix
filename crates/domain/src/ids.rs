@@ -151,4 +151,20 @@ mod tests {
         assert_eq!(serde_json::from_str::<ServerId>(&json).unwrap(), server);
         assert_ne!(JobId::new(), JobId::new());
     }
+
+    #[test]
+    fn ids_expose_their_inner_value_and_defaults() {
+        let id = LibraryId::from("lib");
+        assert_eq!(id.as_str(), "lib");
+        assert_eq!(id.as_ref(), "lib");
+        assert_eq!(id.clone().into_inner(), "lib");
+        assert_eq!(LibraryId::from(String::from("lib")), id);
+
+        let job = JobId::default();
+        assert_eq!(JobId::from(job.as_uuid()), job);
+
+        let server = ServerId::new();
+        assert_eq!(ServerId::from(server.0), server);
+        assert_eq!(server.to_string(), server.0.to_string());
+    }
 }
