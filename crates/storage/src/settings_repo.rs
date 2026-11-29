@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::db::Database;
 use crate::error::StorageError;
+use crate::rows;
 
 /// Well-known setting keys. Unknown keys are allowed for forward compatibility.
 pub mod keys {
@@ -47,26 +48,24 @@ impl SettingsRepo {
     /// Returns `Ok(None)` when unset. A stored value that no longer decodes is reported as
     /// `Invalid` so the caller can fall back explicitly rather than silently.
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StorageError> {
-        let raw: Option<String> = {
+        let raw = {
             let conn = self.db.connection()?;
-            let mut stmt = conn.prepare("SELECT value FROM user_settings WHERE key = ?1")?;
-            let mut rows = stmt.query([key])?;
-            match rows.next()? {
-                Some(row) => Some(row.get(0)?),
-                None => None,
-            }
+            rows::query_optional(
+                &conn,
+                "SELECT value FROM user_settings WHERE key = ?1",
+                [key],
+                |row| row.get::<_, String>(0),
+            )?
         };
-        match raw {
-            None => Ok(None),
-            Some(raw) => {
-                serde_json::from_str(&raw)
-                    .map(Some)
-                    .map_err(|err| StorageError::Invalid {
-                        field: "setting",
-                        message: err.to_string(),
-                    })
-            }
-        }
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|err| StorageError::Invalid {
+                field: "setting",
+                message: err.to_string(),
+            })
     }
 
     pub fn get_or<T: DeserializeOwned>(&self, key: &str, default: T) -> Result<T, StorageError> {

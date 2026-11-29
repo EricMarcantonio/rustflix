@@ -7,6 +7,7 @@ use rustflix_domain::{DownloadJob, DownloadState, ItemId, JobId, OfflineMediaIte
 
 use crate::db::Database;
 use crate::error::StorageError;
+use crate::rows;
 
 #[derive(Clone, Debug)]
 pub struct DownloadRepo {
@@ -48,20 +49,19 @@ impl DownloadRepo {
     }
 
     pub fn get_job(&self, id: JobId) -> Result<Option<DownloadJob>, StorageError> {
-        let row: Option<(String, String)> = {
+        let row = {
             let conn = self.db.connection()?;
-            let mut stmt =
-                conn.prepare("SELECT state, payload FROM download_jobs WHERE id = ?1")?;
-            let mut rows = stmt.query([id.to_string()])?;
-            match rows.next()? {
-                Some(row) => Some((row.get(0)?, row.get(1)?)),
-                None => None,
-            }
+            rows::query_optional(
+                &conn,
+                "SELECT state, payload FROM download_jobs WHERE id = ?1",
+                [id.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
         };
-        match row {
-            None => Ok(None),
-            Some((state, payload)) => decode_job(id, &state, &payload).map(Some),
-        }
+        let Some((state, payload)) = row else {
+            return Ok(None);
+        };
+        decode_job(id, &state, &payload).map(Some)
     }
 
     /// Jobs that still owe work: queued, downloading, paused, failed (retryable).
@@ -128,12 +128,10 @@ impl DownloadRepo {
                 "SELECT item_id, payload FROM offline_media
                  WHERE server_id = ?1 ORDER BY downloaded_at_unix DESC",
             )?;
-            let mut out = Vec::new();
-            let mut rows = stmt.query([server_id.to_string()])?;
-            while let Some(row) = rows.next()? {
-                out.push((row.get(0)?, row.get(1)?));
-            }
-            out
+            let rows = stmt.query_map([server_id.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         rows.into_iter()
             .map(|(item_id, payload)| {
@@ -152,29 +150,24 @@ impl DownloadRepo {
         server_id: ServerId,
         item_id: &ItemId,
     ) -> Result<Option<OfflineMediaItem>, StorageError> {
-        let payload: Option<String> = {
+        let payload = {
             let conn = self.db.connection()?;
-            let mut stmt = conn.prepare(
+            rows::query_optional(
+                &conn,
                 "SELECT payload FROM offline_media WHERE server_id = ?1 AND item_id = ?2",
-            )?;
-            let mut rows =
-                stmt.query(rusqlite::params![server_id.to_string(), item_id.as_str()])?;
-            match rows.next()? {
-                Some(row) => Some(row.get(0)?),
-                None => None,
-            }
+                rusqlite::params![server_id.to_string(), item_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )?
         };
-        match payload {
-            None => Ok(None),
-            Some(payload) => {
-                serde_json::from_str(&payload)
-                    .map(Some)
-                    .map_err(|err| StorageError::Corrupt {
-                        entity: "offline media",
-                        message: err.to_string(),
-                    })
-            }
-        }
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        serde_json::from_str(&payload)
+            .map(Some)
+            .map_err(|err| StorageError::Corrupt {
+                entity: "offline media",
+                message: err.to_string(),
+            })
     }
 
     pub fn delete_offline(
@@ -219,12 +212,14 @@ impl DownloadRepo {
         let rows: Vec<(String, String, String)> = {
             let conn = self.db.connection()?;
             let mut stmt = conn.prepare(sql)?;
-            let mut out = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                out.push((row.get(0)?, row.get(1)?, row.get(2)?));
-            }
-            out
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         rows.into_iter()
             .map(|(id, state, payload)| {
