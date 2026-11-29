@@ -17,6 +17,8 @@ Likelihood (L) and impact (I) are H/M/L. Owner is the role accountable for the m
 | R11 | Single-maintainer bus factor / review rubber-stamping | M | M | independent QA reviewer role; self-review flagged in PR body | owner | accepted |
 | R12 | Scope creep (Live TV, casting, music) | M | M | out of scope in ROADMAP; issues rejected with reference to this row | coordinator | controlled |
 | R13 | Platform claims outrun evidence | M | H | evidence levels E0–E4 in PLATFORM_SUPPORT; release gate checks them | coordinator | controlled |
+| R14 | `quick-xml 0.30` advisories (RUSTSEC-2026-0194/-0195, high) in the Linux UI stack | L | M | triaged: reached only via build-time Wayland codegen and local D-Bus introspection, never server data; ignores carry issue #10 and expire 2027-03-01 | coordinator | **accepted with expiry** |
+| R15 | Dependency graph / dependency-review API unavailable (403) on this repository | M | L | keep the job honest and non-required; secret scanning + push protection enabled; owner can enable dependency graph in repo settings | coordinator / owner | open |
 
 Escalation: any risk moving to impact H with no mitigation triggers a status update and an owner
 decision request before further feature work.

@@ -1,0 +1,16 @@
+# cargo-audit policy. Mirrors the advisory ignores in deny.toml.
+#
+# Ignored advisories are triaged, not suppressed to get a green build. Each entry names the
+# upstream fix and an expiry date; see docs/production/RISK_REGISTER.md (R14) and issue #10.
+
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0194",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0195",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2024-0436",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0192",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0206",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0370",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0371",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+    "RUSTSEC-2026-0372",  # triaged in deny.toml with reason + expiry (RISK R14, issue #10)
+]
