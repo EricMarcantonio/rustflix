@@ -5,6 +5,7 @@ use url::Url;
 
 use crate::db::Database;
 use crate::error::StorageError;
+use crate::rows;
 
 #[derive(Clone, Debug)]
 pub struct ServerProfileRepo {
@@ -45,15 +46,13 @@ impl ServerProfileRepo {
 
     pub fn get(&self, id: ServerId) -> Result<Option<ServerProfile>, StorageError> {
         let conn = self.db.connection()?;
-        let mut stmt = conn.prepare(
+        rows::query_optional(
+            &conn,
             "SELECT id, name, base_url, user_id, user_name, insecure_http_ack, last_connected_unix
              FROM server_profiles WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query([id.to_string()])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(read_profile(row)?)),
-            None => Ok(None),
-        }
+            [id.to_string()],
+            read_profile,
+        )
     }
 
     pub fn list(&self) -> Result<Vec<ServerProfile>, StorageError> {
@@ -62,12 +61,8 @@ impl ServerProfileRepo {
             "SELECT id, name, base_url, user_id, user_name, insecure_http_ack, last_connected_unix
              FROM server_profiles ORDER BY COALESCE(last_connected_unix, 0) DESC, name ASC",
         )?;
-        let rows = stmt.query_map([], read_profile)?;
-        let mut profiles = Vec::new();
-        for profile in rows {
-            profiles.push(profile?);
-        }
-        Ok(profiles)
+        let profiles = stmt.query_map([], read_profile)?;
+        Ok(profiles.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn touch(&self, id: ServerId, now: i64) -> Result<(), StorageError> {
@@ -98,25 +93,33 @@ impl ServerProfileRepo {
 }
 
 fn read_profile(row: &rusqlite::Row<'_>) -> Result<ServerProfile, rusqlite::Error> {
+    // Read the columns in index order so the mapping is checkable against the SELECT above.
     let id: String = row.get(0)?;
+    let name = row.get(1)?;
     let base_url: String = row.get(2)?;
     let user_id: Option<String> = row.get(3)?;
+    let user_name = row.get(4)?;
     let insecure: i64 = row.get(5)?;
+    let last_connected_unix = row.get(6)?;
     Ok(ServerProfile {
         // Profile ids are always written by `upsert` from a UUID; a corrupt value surfaces as a
         // decoding error rather than a panic.
-        id: ServerId(uuid::Uuid::parse_str(&id).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
-        })?),
-        name: row.get(1)?,
-        base_url: Url::parse(&base_url).map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
-        })?,
+        id: ServerId(uuid::Uuid::parse_str(&id).map_err(|err| text_conversion_error(0, err))?),
+        name,
+        base_url: Url::parse(&base_url).map_err(|err| text_conversion_error(2, err))?,
         user_id: user_id.map(UserId::new),
-        user_name: row.get(4)?,
+        user_name,
         insecure_http_ack: insecure != 0,
-        last_connected_unix: row.get(6)?,
+        last_connected_unix,
     })
+}
+
+/// Reports a stored text value that does not decode as a corrupt row instead of swallowing it.
+fn text_conversion_error(
+    index: usize,
+    err: impl std::error::Error + Send + Sync + 'static,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(err))
 }
 
 pub(crate) fn now_unix() -> i64 {

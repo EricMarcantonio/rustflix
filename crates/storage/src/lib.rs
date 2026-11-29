@@ -13,6 +13,7 @@ pub mod library_repo;
 pub mod media_repo;
 pub mod migrations;
 pub mod profile_repo;
+mod rows;
 pub mod settings_repo;
 
 pub use db::Database;

@@ -7,6 +7,7 @@ use rustflix_domain::{ItemId, MediaItem, ServerId};
 
 use crate::db::Database;
 use crate::error::StorageError;
+use crate::rows;
 
 #[derive(Clone, Debug)]
 pub struct MediaCacheRepo {
@@ -65,26 +66,26 @@ impl MediaCacheRepo {
         server_id: ServerId,
         item_id: &ItemId,
     ) -> Result<Option<MediaItem>, StorageError> {
-        let payload: Option<String> = {
+        // The connection guard is released before `drop_entry` takes it again: the mutex is not
+        // reentrant, so reading and evicting must not overlap.
+        let payload = {
             let conn = self.db.connection()?;
-            let mut stmt = conn
-                .prepare("SELECT payload FROM media_items WHERE server_id = ?1 AND item_id = ?2")?;
-            let mut rows =
-                stmt.query(rusqlite::params![server_id.to_string(), item_id.as_str()])?;
-            match rows.next()? {
-                Some(row) => Some(row.get(0)?),
-                None => None,
-            }
+            rows::query_optional(
+                &conn,
+                "SELECT payload FROM media_items WHERE server_id = ?1 AND item_id = ?2",
+                rusqlite::params![server_id.to_string(), item_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )?
         };
-        match payload {
-            None => Ok(None),
-            Some(payload) => match serde_json::from_str::<MediaItem>(&payload) {
-                Ok(item) => Ok(Some(item)),
-                Err(_) => {
-                    self.drop_entry(server_id, item_id)?;
-                    Ok(None)
-                }
-            },
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        match serde_json::from_str::<MediaItem>(&payload) {
+            Ok(item) => Ok(Some(item)),
+            Err(_) => {
+                self.drop_entry(server_id, item_id)?;
+                Ok(None)
+            }
         }
     }
 

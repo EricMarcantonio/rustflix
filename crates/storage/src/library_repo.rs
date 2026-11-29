@@ -71,11 +71,7 @@ impl LibraryRepo {
                 image_tag: row.get(3)?,
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 
