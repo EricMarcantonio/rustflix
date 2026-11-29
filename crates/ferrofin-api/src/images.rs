@@ -68,7 +68,8 @@ impl ImageRequest {
         self
     }
 
-    /// `quality` is clamped to `0..=100` by the caller-visible value, not silently here.
+    /// `quality` is clamped to `0..=100`, the range the contract accepts; the server rejects
+    /// anything above 100 rather than treating it as a hint.
     pub fn quality(mut self, quality: u8) -> Self {
         self.quality = Some(quality.min(100));
         self
