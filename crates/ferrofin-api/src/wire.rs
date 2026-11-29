@@ -21,13 +21,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct PublicSystemInfo {
-    pub local_address: Option<String>,
     pub server_name: Option<String>,
     pub version: Option<String>,
-    pub product_name: Option<String>,
     pub operating_system: Option<String>,
     pub id: Option<String>,
-    pub startup_wizard_completed: Option<bool>,
 }
 
 impl fmt::Debug for PublicSystemInfo {
@@ -94,9 +91,6 @@ impl fmt::Debug for AuthenticationResult {
 pub struct UserDto {
     pub id: Option<String>,
     pub name: Option<String>,
-    pub server_id: Option<String>,
-    pub primary_image_tag: Option<String>,
-    pub has_password: Option<bool>,
 }
 
 impl fmt::Debug for UserDto {
@@ -156,10 +150,8 @@ pub struct UserItemDataDto {
     pub played_percentage: Option<f64>,
     pub unplayed_item_count: Option<i32>,
     pub playback_position_ticks: Option<i64>,
-    pub play_count: Option<i32>,
     pub is_favorite: Option<bool>,
     pub played: Option<bool>,
-    pub last_played_date: Option<String>,
 }
 
 /// `MediaSourceInfo` (subset).
@@ -171,15 +163,10 @@ pub struct MediaSourceInfo {
     pub container: Option<String>,
     pub size: Option<i64>,
     pub bitrate: Option<i64>,
-    pub run_time_ticks: Option<i64>,
     pub supports_direct_play: bool,
     pub supports_direct_stream: bool,
     pub supports_transcoding: bool,
     pub transcoding_url: Option<String>,
-    pub path: Option<String>,
-    pub protocol: Option<String>,
-    pub etag: Option<String>,
-    pub required_http_headers: HashMap<String, String>,
     pub media_streams: Vec<MediaStream>,
 }
 
@@ -203,8 +190,6 @@ pub struct MediaStream {
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub channels: Option<i32>,
-    pub bit_rate: Option<i64>,
-    pub sample_rate: Option<i32>,
     pub video_range: Option<String>,
     pub video_range_type: Option<String>,
 }
