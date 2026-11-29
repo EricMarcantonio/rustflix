@@ -11,7 +11,7 @@ use crate::data::ToastKind;
 use crate::focus::FocusOutcome;
 use crate::routing::{activation_for, item_at, Activation, PlayerControl};
 use crate::screens::playback::SEEK_STEP_TICKS;
-use crate::service::{Request as ServiceRequest, Service};
+use crate::service::{Service, ServiceRequest};
 
 use super::{go_back, navigate_to, open_details, push_toast, UiContext, MISSING_ITEM};
 

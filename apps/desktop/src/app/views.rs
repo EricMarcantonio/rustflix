@@ -12,7 +12,7 @@ use crate::components::empty_state::empty_state;
 use crate::data::{DetailsData, DownloadAction, Loadable};
 use crate::nav::Screen;
 use crate::routing::item_at;
-use crate::service::{Request as ServiceRequest, Service};
+use crate::service::{Service, ServiceRequest};
 
 use super::{go_back, navigate_to, open_item_by_id, push_toast, UiContext};
 
