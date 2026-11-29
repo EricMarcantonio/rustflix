@@ -28,6 +28,10 @@ ignore = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace-internal crates are declared as `{ workspace = true }` path dependencies without a
+# version, which cargo-deny otherwise reports as a wildcard. The literal `*` check is enforced
+# separately by the `format + manifest policy` CI job, so path dependencies may stay unversioned.
+allow-wildcard-paths = true
 highlight = "all"
 deny = [
     # GPL-family crates would change the distribution licence of the shipped binary.
