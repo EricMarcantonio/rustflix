@@ -17,6 +17,8 @@ secrets/
 /media
 /downloads
 /test-media
+# Generated playback fixtures (scripts/media/make-media.sh); the manifest is committed instead
+/.media/
 *.part
 *.mkv
 *.mp4
