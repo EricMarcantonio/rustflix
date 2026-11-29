@@ -23,11 +23,6 @@ ignore = [
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
 ]
-# Unmaintained crates are reported as warnings so a stale dependency is visible without blocking
-# every build; they are reviewed at each dependency update.
-[advisories.unmaintained]
-workspace = "warn"
-
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

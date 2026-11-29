@@ -59,7 +59,10 @@ jobs:
 
   dependency-review:
     name: dependency review (PR only)
-    if: github.event_name == 'pull_request'
+    # The dependency-review API answers 403 while this repository's dependency graph is not
+    # available (RISK R15). Enable the repo variable once it is; the job is kept so the gate is one
+    # switch away instead of being silently deleted.
+    if: github.event_name == 'pull_request' && vars.ENABLE_DEPENDENCY_REVIEW == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
