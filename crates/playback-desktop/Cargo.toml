@@ -7,11 +7,9 @@ rust-version = "1.85"
 license = "MIT"
 publish = false
 
-# Standalone workspace on purpose (issue #6): the coordinator owns the root `Cargo.toml`, so this
-# crate must build and test on its own until the workspace membership line is added.
-# The nested `[workspace]` table is what keeps the root workspace from claiming this package.
-[workspace]
-
+# Member of the root workspace. The `libmpv` feature stays off by default: it links a system libmpv
+# whose default build is GPLv2+, so shipping it requires the licensing decision in
+# docs/production/DECISIONS/0012-playback-licensing.md.
 [features]
 default = []
 # Pulls in the `libmpv2` binding and links against a system libmpv (`brew install mpv` on macOS).
