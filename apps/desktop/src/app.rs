@@ -86,80 +86,83 @@ fn open_details(
 /// Applies one service update to the UI signals.
 ///
 /// Kept as a free function so every branch is reachable from a unit test without a renderer.
-#[allow(clippy::too_many_arguments)]
-fn apply_update(
-    update: Update,
-    mut snapshot: Signal<SessionSnapshot>,
+/// Handles the update pump mutates. `Signal` is `Copy`, so this stays a cheap value and keeps
+/// `apply_update` to one data parameter instead of nine.
+#[derive(Clone, Copy)]
+struct UiContext {
+    snapshot: Signal<SessionSnapshot>,
     selected: Signal<Option<MediaItem>>,
-    mut connect_status: Signal<Loadable<()>>,
-    mut details: Signal<Option<DetailsData>>,
-    mut playback_view: Signal<PlaybackView>,
+    connect_status: Signal<Loadable<()>>,
+    details: Signal<Option<DetailsData>>,
+    playback_view: Signal<PlaybackView>,
     toasts: Signal<Vec<ToastMessage>>,
     next_toast_id: Signal<u64>,
     nav: Signal<NavState>,
     focus: Signal<FocusStore>,
-) {
+}
+
+fn apply_update(mut ui: UiContext, update: Update) {
     match update {
         Update::Connected { server, user } => {
             {
-                let mut current = snapshot.write();
+                let mut current = ui.snapshot.write();
                 current.server_label = server;
                 current.user_label = user;
             }
-            connect_status.set(Loadable::Ready(()));
-            navigate_to(nav, focus, Screen::Home);
+            ui.connect_status.set(Loadable::Ready(()));
+            navigate_to(ui.nav, ui.focus, Screen::Home);
         }
         Update::ConnectFailed(message) => {
-            connect_status.set(Loadable::failed(message.clone()));
-            push_toast(toasts, next_toast_id, ToastKind::Error, message);
+            ui.connect_status.set(Loadable::failed(message.clone()));
+            push_toast(ui.toasts, ui.next_toast_id, ToastKind::Error, message);
         }
         Update::Home(data) => {
-            snapshot.write().home = *data;
+            ui.snapshot.write().home = *data;
         }
         Update::HomeFailed(message) => {
-            snapshot.write().home = crate::data::HomeData {
+            ui.snapshot.write().home = crate::data::HomeData {
                 hero: Loadable::failed(message.clone()),
                 rows: Vec::new(),
             };
-            push_toast(toasts, next_toast_id, ToastKind::Error, message);
+            push_toast(ui.toasts, ui.next_toast_id, ToastKind::Error, message);
         }
         Update::Library { kind, data } => match kind {
-            rustflix_domain::MediaKind::Movie => snapshot.write().movies = data,
-            rustflix_domain::MediaKind::Series => snapshot.write().series = data,
+            rustflix_domain::MediaKind::Movie => ui.snapshot.write().movies = data,
+            rustflix_domain::MediaKind::Series => ui.snapshot.write().series = data,
             _ => {}
         },
         Update::Search { data, .. } => {
-            snapshot.write().search = data;
+            ui.snapshot.write().search = data;
         }
         Update::Details(found) => {
             let item = found.item.clone();
-            details.set(Some(*found));
-            open_details(nav, focus, selected, item);
+            ui.details.set(Some(*found));
+            open_details(ui.nav, ui.focus, ui.selected, item);
         }
         Update::PlaybackState(Some(view)) => {
             let active = view.state_label != "idle"
                 && view.state_label != "ended"
                 && view.state_label != "failed";
-            playback_view.set(view);
-            if active && nav.read().current() != Screen::Player {
-                navigate_to(nav, focus, Screen::Player);
+            ui.playback_view.set(view);
+            if active && ui.nav.read().current() != Screen::Player {
+                navigate_to(ui.nav, ui.focus, Screen::Player);
             }
         }
         Update::PlaybackState(None) => {}
         Update::Downloads(data) => {
-            snapshot.write().downloads = *data;
+            ui.snapshot.write().downloads = *data;
         }
         Update::Offline(data) => {
-            snapshot.write().offline = *data;
+            ui.snapshot.write().offline = *data;
         }
         Update::DownloadNote(note) => {
-            push_toast(toasts, next_toast_id, ToastKind::Info, note);
+            push_toast(ui.toasts, ui.next_toast_id, ToastKind::Info, note);
         }
         Update::Playback(message) => {
-            push_toast(toasts, next_toast_id, ToastKind::Info, message);
+            push_toast(ui.toasts, ui.next_toast_id, ToastKind::Info, message);
         }
         Update::Error(message) => {
-            push_toast(toasts, next_toast_id, ToastKind::Error, message);
+            push_toast(ui.toasts, ui.next_toast_id, ToastKind::Error, message);
         }
     }
 }
@@ -179,6 +182,18 @@ pub fn App() -> Element {
     let playback_view = use_signal(PlaybackView::default);
     let service = use_signal(Service::start);
 
+    let ui = UiContext {
+        snapshot,
+        selected,
+        connect_status,
+        details,
+        playback_view,
+        toasts,
+        next_toast_id,
+        nav,
+        focus,
+    };
+
     // Drain service updates without blocking the render thread. 100 ms is imperceptible next to
     // the network latency the updates report on.
     let update_service = service();
@@ -187,18 +202,7 @@ pub fn App() -> Element {
         async move {
             loop {
                 for update in service.drain() {
-                    apply_update(
-                        update,
-                        snapshot,
-                        selected,
-                        connect_status,
-                        details,
-                        playback_view,
-                        toasts,
-                        next_toast_id,
-                        nav,
-                        focus,
-                    );
+                    apply_update(ui, update);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }

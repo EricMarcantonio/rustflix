@@ -137,10 +137,7 @@ impl Service {
     }
 }
 
-async fn run_service(
-    mut requests: UnboundedReceiver<Request>,
-    updates: std::sync::mpsc::Sender<Update>,
-) {
+async fn run_service(mut requests: UnboundedReceiver<Request>, updates: Updates) {
     let core = match AppCore::open(
         AppPaths::resolve().unwrap_or_else(|_| AppPaths::from_root("rustflix-data")),
     )
@@ -148,17 +145,20 @@ async fn run_service(
     {
         Ok(core) => core,
         Err(err) => {
-            let _ = updates.send(Update::Error(err.user_message()));
+            notify(&updates, Update::Error(err.user_message()));
             return;
         }
     };
 
     match core.restore().await {
         Ok(Some(connected)) => {
-            let _ = updates.send(Update::Connected {
-                server: connected.profile.name.clone(),
-                user: connected.user_name.clone(),
-            });
+            notify(
+                &updates,
+                Update::Connected {
+                    server: connected.profile.name.clone(),
+                    user: connected.user_name.clone(),
+                },
+            );
             send_home(&core, &updates).await;
             for kind in [MediaKind::Movie, MediaKind::Series] {
                 send_library(&core, kind, &updates).await;
@@ -167,7 +167,7 @@ async fn run_service(
         Ok(None) => {}
         Err(err) => {
             // A stale token is not fatal: the user is sent back to the connect screen.
-            let _ = updates.send(Update::ConnectFailed(err.user_message()));
+            notify(&updates, Update::ConnectFailed(err.user_message()));
         }
     }
 
@@ -176,145 +176,197 @@ async fn run_service(
     }
 }
 
-async fn dispatch(core: &AppCore, request: Request, updates: &std::sync::mpsc::Sender<Update>) {
+/// Channel the service thread answers on.
+type Updates = std::sync::mpsc::Sender<Update>;
+
+/// Sends one update. A closed receiver (UI gone) is not an error worth propagating.
+fn notify(updates: &Updates, update: Update) {
+    let _ = updates.send(update);
+}
+
+/// Routes one request to the smallest helper that can serve it.
+async fn dispatch(core: &AppCore, request: Request, updates: &Updates) {
     match request {
-        Request::Connect(request) => {
-            let mut core_request =
-                CoreConnectRequest::new(request.server_url, request.username, request.password)
-                    .allow_insecure_http(request.insecure_ack);
-            core_request.display_name = String::new();
-            match core.connect(core_request).await {
-                Ok(connected) => {
-                    let _ = updates.send(Update::Connected {
-                        server: connected.profile.name.clone(),
-                        user: connected.user_name.clone(),
-                    });
-                    send_home(core, updates).await;
-                    for kind in [MediaKind::Movie, MediaKind::Series] {
-                        send_library(core, kind, updates).await;
-                    }
-                }
-                Err(err) => {
-                    let _ = updates.send(Update::ConnectFailed(err.user_message()));
-                }
-            }
-        }
+        Request::Connect(request) => connect(core, request, updates).await,
         Request::LoadHome => send_home(core, updates).await,
         Request::LoadLibrary { kind } => send_library(core, kind, updates).await,
-        Request::Search(query) => {
-            let data = match core.search(&query, None).await {
-                Ok(items) => SearchData {
-                    query: query.clone(),
-                    results: Loadable::Ready(items),
+        Request::Search(query) => search(core, query, updates).await,
+        Request::OpenItem(item_id) => open_item(core, item_id, updates).await,
+        playback @ (Request::Play(_)
+        | Request::Pause
+        | Request::Resume
+        | Request::SeekTo(_)
+        | Request::Stop
+        | Request::PlayOffline(_)
+        | Request::PollStatus) => playback_request(core, playback, updates).await,
+        download @ (Request::DownloadItem(_)
+        | Request::LoadDownloads
+        | Request::DownloadAction { .. }
+        | Request::LoadOffline) => download_request(core, download, updates).await,
+    }
+}
+
+/// URL → health → login → session, then the screens that need a session.
+async fn connect(core: &AppCore, request: ConnectRequest, updates: &Updates) {
+    let core_request =
+        CoreConnectRequest::new(request.server_url, request.username, request.password)
+            .allow_insecure_http(request.insecure_ack);
+    match core.connect(core_request).await {
+        Ok(connected) => {
+            notify(
+                updates,
+                Update::Connected {
+                    server: connected.profile.name.clone(),
+                    user: connected.user_name.clone(),
                 },
-                Err(err) => SearchData {
-                    query: query.clone(),
-                    results: Loadable::failed(err.user_message()),
-                },
-            };
-            let _ = updates.send(Update::Search { query, data });
-        }
-        Request::OpenItem(item_id) => match core.item(&item_id).await {
-            Ok(item) => {
-                let seasons = match item.kind {
-                    MediaKind::Series => match core.series_children(&item.id).await {
-                        Ok(seasons) => season_groups(&seasons),
-                        Err(err) => {
-                            // The series itself still renders; the season list reports why not.
-                            let _ = updates.send(Update::Error(err.user_message()));
-                            Vec::new()
-                        }
-                    },
-                    MediaKind::Season => match core.season_episodes(&item.id).await {
-                        Ok(episodes) => vec![SeasonGroup {
-                            season: item.index_number.unwrap_or(1),
-                            name: Some(item.name.clone()),
-                            episodes,
-                        }],
-                        Err(err) => {
-                            let _ = updates.send(Update::Error(err.user_message()));
-                            Vec::new()
-                        }
-                    },
-                    _ => Vec::new(),
-                };
-                let _ = updates.send(Update::Details(Box::new(DetailsData {
-                    resume_ticks: Some(item.user_data.playback_position_ticks)
-                        .filter(|ticks| *ticks > 0),
-                    item,
-                    seasons,
-                    downloaded: false,
-                })));
+            );
+            send_home(core, updates).await;
+            for kind in [MediaKind::Movie, MediaKind::Series] {
+                send_library(core, kind, updates).await;
             }
+        }
+        Err(err) => notify(updates, Update::ConnectFailed(err.user_message())),
+    }
+}
+
+async fn search(core: &AppCore, query: String, updates: &Updates) {
+    let data = match core.search(&query, None).await {
+        Ok(items) => SearchData {
+            query: query.clone(),
+            results: Loadable::Ready(items),
+        },
+        Err(err) => SearchData {
+            query: query.clone(),
+            results: Loadable::failed(err.user_message()),
+        },
+    };
+    notify(updates, Update::Search { query, data });
+}
+
+/// Item details plus, for a series or season, its episode tree.
+async fn open_item(core: &AppCore, item_id: ItemId, updates: &Updates) {
+    let item = match core.item(&item_id).await {
+        Ok(item) => item,
+        Err(err) => {
+            notify(updates, Update::Error(err.user_message()));
+            return;
+        }
+    };
+    let seasons = match item.kind {
+        MediaKind::Series => match core.series_children(&item.id).await {
+            Ok(seasons) => season_groups(&seasons),
             Err(err) => {
-                let _ = updates.send(Update::Error(err.user_message()));
+                // The series itself still renders; the season list stays empty and says why.
+                notify(updates, Update::Error(err.user_message()));
+                Vec::new()
             }
         },
-        Request::Play(item_id) => {
-            if core.playback_snapshot().await.is_none() {
-                let _ =
-                    updates.send(Update::Playback("Playback is not available in this build yet (no engine attached — see docs/ADR/0003).".to_owned()));
-                return;
-            }
-            let capabilities = rustflix_domain::EngineCapabilities::default();
-            match core.prepare_playback(&item_id, &capabilities).await {
-                Ok(prepared) => match core.start_playback(prepared).await {
-                    Ok(()) => {
-                        let _ = updates.send(Update::Playback("Preparing playback…".to_owned()));
-                    }
-                    Err(err) => {
-                        let _ = updates.send(Update::Playback(err.user_message()));
-                    }
-                },
-                Err(err) => {
-                    let _ = updates.send(Update::Playback(err.user_message()));
-                }
-            }
-        }
-        Request::Pause => match core.pause_playback().await {
-            Ok(()) => {
-                let _ = updates.send(Update::Playback("Paused".to_owned()));
-            }
+        MediaKind::Season => match core.season_episodes(&item.id).await {
+            Ok(episodes) => vec![SeasonGroup {
+                season: item.index_number.unwrap_or(1),
+                name: Some(item.name.clone()),
+                episodes,
+            }],
             Err(err) => {
-                let _ = updates.send(Update::Playback(err.user_message()));
+                notify(updates, Update::Error(err.user_message()));
+                Vec::new()
             }
+        },
+        _ => Vec::new(),
+    };
+    notify(
+        updates,
+        Update::Details(Box::new(DetailsData {
+            resume_ticks: Some(item.user_data.playback_position_ticks).filter(|ticks| *ticks > 0),
+            item,
+            seasons,
+            downloaded: false,
+        })),
+    );
+}
+
+async fn playback_request(core: &AppCore, request: Request, updates: &Updates) {
+    match request {
+        Request::Play(item_id) => play(core, item_id, updates).await,
+        Request::Pause => match core.pause_playback().await {
+            Ok(()) => notify(updates, Update::Playback("Paused".to_owned())),
+            Err(err) => notify(updates, Update::Playback(err.user_message())),
         },
         Request::Resume => match core.resume_playback().await {
-            Ok(()) => {
-                let _ = updates.send(Update::Playback("Playing".to_owned()));
-            }
-            Err(err) => {
-                let _ = updates.send(Update::Playback(err.user_message()));
-            }
+            Ok(()) => notify(updates, Update::Playback("Playing".to_owned())),
+            Err(err) => notify(updates, Update::Playback(err.user_message())),
         },
         Request::SeekTo(ticks) => match core.seek_playback(ticks).await {
-            Ok(position) => {
-                let _ = updates.send(Update::Playback(format!(
+            Ok(position) => notify(
+                updates,
+                Update::Playback(format!(
                     "Position {}",
                     rustflix_domain::format_position(position)
-                )));
-            }
-            Err(err) => {
-                let _ = updates.send(Update::Playback(err.user_message()));
-            }
+                )),
+            ),
+            Err(err) => notify(updates, Update::Playback(err.user_message())),
+        },
+        Request::Stop => match core.stop_playback().await {
+            Ok(()) => notify(updates, Update::Playback("Stopped".to_owned())),
+            Err(err) => notify(updates, Update::Playback(err.user_message())),
+        },
+        Request::PlayOffline(item_id) => match core.play_offline(&item_id).await {
+            Ok(()) => notify(
+                updates,
+                Update::Playback("Playing from local storage…".to_owned()),
+            ),
+            Err(err) => notify(updates, Update::Playback(err.user_message())),
         },
         Request::PollStatus => {
             let view = core.playback_snapshot().await.map(playback_view);
-            let _ = updates.send(Update::PlaybackState(view));
+            notify(updates, Update::PlaybackState(view));
             for event in core.drain_download_events() {
                 if let Some(note) = download_note(&event) {
-                    let _ = updates.send(Update::DownloadNote(note));
+                    notify(updates, Update::DownloadNote(note));
                 }
             }
             send_downloads(core, updates);
         }
+        other => unreachable!("dispatch routed {other:?} to the playback handler"),
+    }
+}
+
+async fn play(core: &AppCore, item_id: ItemId, updates: &Updates) {
+    if core.playback_snapshot().await.is_none() {
+        notify(
+            updates,
+            Update::Playback(
+                "Playback is not available in this build yet (no engine attached — see docs/ADR/0003)."
+                    .to_owned(),
+            ),
+        );
+        return;
+    }
+    let capabilities = rustflix_domain::EngineCapabilities::default();
+    let outcome = match core.prepare_playback(&item_id, &capabilities).await {
+        Ok(prepared) => core
+            .start_playback(prepared)
+            .await
+            .map(|()| "Preparing playback…".to_owned()),
+        Err(err) => Err(err),
+    };
+    notify(
+        updates,
+        match outcome {
+            Ok(message) => Update::Playback(message),
+            Err(err) => Update::Playback(err.user_message()),
+        },
+    );
+}
+
+async fn download_request(core: &AppCore, request: Request, updates: &Updates) {
+    match request {
         Request::DownloadItem(item_id) => match core.enqueue_download(&item_id).await {
-            Ok(job) => {
-                let _ = updates.send(Update::DownloadNote(format!("Queued download {job}.")));
-            }
-            Err(err) => {
-                let _ = updates.send(Update::DownloadNote(err.user_message()));
-            }
+            Ok(job) => notify(
+                updates,
+                Update::DownloadNote(format!("Queued download {job}.")),
+            ),
+            Err(err) => notify(updates, Update::DownloadNote(err.user_message())),
         },
         Request::LoadDownloads => send_downloads(core, updates),
         Request::DownloadAction { job_id, action } => {
@@ -329,45 +381,31 @@ async fn dispatch(core: &AppCore, request: Request, updates: &std::sync::mpsc::S
                 Ok(()) => format!("{} applied.", action.label()),
                 Err(err) => err.user_message(),
             };
-            let _ = updates.send(Update::DownloadNote(note));
+            notify(updates, Update::DownloadNote(note));
             send_downloads(core, updates);
         }
-        Request::PlayOffline(item_id) => match core.play_offline(&item_id).await {
-            Ok(()) => {
-                let _ = updates.send(Update::Playback("Playing from local storage…".to_owned()));
-            }
-            Err(err) => {
-                let _ = updates.send(Update::Playback(err.user_message()));
-            }
-        },
-        Request::LoadOffline => {
-            let data = match core.offline_items() {
-                Ok(items) => {
-                    let used = items.iter().map(|item| item.size_bytes).sum();
-                    OfflineData {
-                        items: Loadable::Ready(items),
-                        used_bytes: used,
-                    }
-                }
-                Err(err) => OfflineData {
-                    items: Loadable::failed(err.user_message()),
-                    used_bytes: 0,
-                },
-            };
-            let _ = updates.send(Update::Offline(Box::new(data)));
-        }
-        Request::Stop => match core.stop_playback().await {
-            Ok(()) => {
-                let _ = updates.send(Update::Playback("Stopped".to_owned()));
-            }
-            Err(err) => {
-                let _ = updates.send(Update::Playback(err.user_message()));
-            }
-        },
+        Request::LoadOffline => send_offline(core, updates),
+        other => unreachable!("dispatch routed {other:?} to the download handler"),
     }
 }
 
-/// Series tree → the details screen's season groups.
+fn send_offline(core: &AppCore, updates: &Updates) {
+    let data = match core.offline_items() {
+        Ok(items) => {
+            let used = items.iter().map(|item| item.size_bytes).sum();
+            OfflineData {
+                items: Loadable::Ready(items),
+                used_bytes: used,
+            }
+        }
+        Err(err) => OfflineData {
+            items: Loadable::failed(err.user_message()),
+            used_bytes: 0,
+        },
+    };
+    notify(updates, Update::Offline(Box::new(data)));
+}
+
 pub fn season_groups(
     seasons: &[(rustflix_domain::MediaItem, Vec<rustflix_domain::MediaItem>)],
 ) -> Vec<SeasonGroup> {
@@ -381,14 +419,17 @@ pub fn season_groups(
         .collect()
 }
 
-fn send_downloads(core: &AppCore, updates: &std::sync::mpsc::Sender<Update>) {
+fn send_downloads(core: &AppCore, updates: &Updates) {
     let jobs = core.download_jobs();
     let (used, free) = core.download_storage();
-    let _ = updates.send(Update::Downloads(Box::new(DownloadsData {
-        jobs: Loadable::Ready(jobs),
-        used_bytes: used,
-        total_bytes: used.saturating_add(free),
-    })));
+    notify(
+        updates,
+        Update::Downloads(Box::new(DownloadsData {
+            jobs: Loadable::Ready(jobs),
+            used_bytes: used,
+            total_bytes: used.saturating_add(free),
+        })),
+    );
 }
 
 /// Turns a download event into a short, token-free line for the toast host.
@@ -432,15 +473,15 @@ pub fn playback_view(
     }
 }
 
-async fn send_home(core: &AppCore, updates: &std::sync::mpsc::Sender<Update>) {
+async fn send_home(core: &AppCore, updates: &Updates) {
     let update = match core.home().await {
         Ok(sections) => Update::Home(Box::new(home_data(&sections))),
         Err(err) => Update::HomeFailed(err.user_message()),
     };
-    let _ = updates.send(update);
+    notify(updates, update);
 }
 
-async fn send_library(core: &AppCore, kind: MediaKind, updates: &std::sync::mpsc::Sender<Update>) {
+async fn send_library(core: &AppCore, kind: MediaKind, updates: &Updates) {
     let libraries = core.libraries().await;
     let data = match libraries {
         Ok(libraries) => {
@@ -458,7 +499,7 @@ async fn send_library(core: &AppCore, kind: MediaKind, updates: &std::sync::mpsc
         }
         Err(err) => library_data(kind, Loadable::failed(err.user_message())),
     };
-    let _ = updates.send(Update::Library { kind, data });
+    notify(updates, Update::Library { kind, data });
 }
 
 fn library_matches(collection_type: Option<&str>, kind: MediaKind) -> bool {

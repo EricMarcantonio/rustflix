@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rustflix_auth::{AuthService, CredentialStore, FileCredentialStore, Session};
 use rustflix_domain::{ItemId, LibraryId, MediaItem, MediaKind, ServerInfo, ServerProfile, UserId};
 use rustflix_ferrofin_api::{
-    ApiToken, DeviceInfo, FerrofinClient, ImageRequest, ItemsPage, ItemsQuery, Password, SortOrder,
+    DeviceInfo, FerrofinClient, ImageRequest, ItemsPage, ItemsQuery, Password, SortOrder,
 };
 use rustflix_playback_core::{PlaybackController, PlaybackSnapshot};
 use rustflix_storage::{Database, LibraryRecord, MediaCacheRepo, ServerProfileRepo, SettingsRepo};
@@ -99,7 +99,8 @@ struct ActiveSession {
     client: FerrofinClient,
 }
 
-struct Inner {
+/// Long-lived state behind the `Arc`; `AppCore` is the cheap handle.
+struct AppCoreState {
     paths: AppPaths,
     profiles: ServerProfileRepo,
     libraries: rustflix_storage::LibraryRepo,
@@ -116,7 +117,7 @@ struct Inner {
 /// Handle to the application service layer. Cheap to clone.
 #[derive(Clone)]
 pub struct AppCore {
-    inner: Arc<Inner>,
+    inner: Arc<AppCoreState>,
 }
 
 impl AppCore {
@@ -133,7 +134,7 @@ impl AppCore {
             rustflix_storage::SqliteDownloadStore::shared(download_repo.clone()),
             reqwest::Client::new(),
         );
-        let inner = Inner {
+        let inner = AppCoreState {
             profiles: ServerProfileRepo::new(db.clone()),
             libraries: rustflix_storage::LibraryRepo::new(db.clone()),
             media: MediaCacheRepo::new(db),
@@ -733,9 +734,3 @@ pub fn now_unix() -> i64 {
 
 /// Re-exported for the UI so it never needs `rustflix_ferrofin_api` directly.
 pub use rustflix_ferrofin_api::SortOrder as UserSortOrder;
-
-/// Unused-token guard: keeps `ApiToken` import meaningful for the `with_token` calls above.
-#[allow(dead_code)]
-fn _token_is_opaque(token: &ApiToken) -> bool {
-    token.is_empty()
-}
