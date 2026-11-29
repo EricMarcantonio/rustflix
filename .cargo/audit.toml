@@ -1,0 +1,14 @@
+# cargo-audit policy. Mirrors the advisory ignores in deny.toml.
+#
+# Ignored advisories are triaged, not suppressed to get a green build. Each entry names the
+# upstream fix and an expiry date; see docs/production/RISK_REGISTER.md (R14) and issue #10.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0194 / -0195: quick-xml 0.30.0 (high, XML DoS / quadratic attribute check).
+    # Reached only via wayland-scanner (build-time protocol codegen on Linux) and zbus_xml
+    # (introspection XML from the local session bus). Neither parses server-provided metadata,
+    # artwork or subtitles. Drop these entries when the wayland/zbus bumps land (issue #10).
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]

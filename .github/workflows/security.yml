@@ -86,9 +86,9 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-cyclonedx
-      - run: cargo cyclonedx --format json --spec-version 1.5 --output-pattern package
+      - run: cargo cyclonedx --format json --spec-version 1.5 --all --override-filename sbom
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sbom
-          path: "**/*.cdx.json"
+          path: "**/sbom.json"
           retention-days: 14

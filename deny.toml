@@ -15,7 +15,18 @@ vulnerability = "deny"
 unmaintained = "warn"
 unsound = "deny"
 yanked = "deny"
-ignore = []
+# Triaged ignores, not blanket suppression. See .cargo/audit.toml and RISK_REGISTER R14:
+# quick-xml 0.30 is pulled only by wayland-scanner (build-time codegen) and zbus_xml (local D-Bus
+# introspection), not by any path that parses server-supplied data. Remove on the wayland/zbus
+# bump tracked in issue #10.
+ignore = [
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+]
+# Unmaintained crates are reported as warnings so a stale dependency is visible without blocking
+# every build; they are reviewed at each dependency update.
+[advisories.unmaintained]
+workspace = "warn"
 
 [bans]
 multiple-versions = "warn"

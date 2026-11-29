@@ -31,7 +31,8 @@ Ferrofin/Jellyfin is out of scope; trust assumptions are stated instead.
 
 ## 3. Required controls before a production release
 
-1. `cargo audit` and `cargo deny check` in CI, no untriaged critical/high.
+1. `cargo audit` and `cargo deny check` in CI, no untriaged critical/high. Two advisories are
+   triaged and time-boxed (R14, issue #10); everything else fails the job.
 2. Secret scanning in CI (gitleaks or GitHub secret scanning) over commits and artifacts.
 3. GitHub Actions pinned to commit SHAs; least-privilege `permissions:` per workflow (already
    `contents: read` for CI).
