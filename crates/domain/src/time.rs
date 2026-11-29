@@ -80,5 +80,8 @@ mod tests {
             format_position(3 * 60 * TICKS_PER_SECOND + 7 * TICKS_PER_SECOND),
             "3:07"
         );
+        assert_eq!(format_runtime(0), "0m");
+        assert_eq!(format_position(0), "0:00");
+        assert_eq!(duration_to_ticks(Duration::ZERO), 0);
     }
 }

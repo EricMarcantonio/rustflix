@@ -160,14 +160,9 @@ impl MediaItem {
         }
     }
 
-    /// Label such as `S1E4` for episodes, empty otherwise.
+    /// Season/episode label such as `S1E4`, when the server reported index numbers.
     pub fn episode_label(&self) -> Option<String> {
-        match (self.parent_index_number, self.index_number) {
-            (Some(season), Some(episode)) => Some(format!("S{season}E{episode}")),
-            (None, Some(episode)) => Some(format!("E{episode}")),
-            (Some(season), None) => Some(format!("S{season}")),
-            (None, None) => None,
-        }
+        format_episode_label(self.parent_index_number, self.index_number)
     }
 
     /// Resume progress in `0.0..=1.0`, or `None` when nothing has been watched.
@@ -355,20 +350,31 @@ impl MediaSource {
     }
 
     pub fn default_audio_index(&self) -> Option<i32> {
-        let audio: Vec<_> = self.audio_streams();
-        audio
-            .iter()
-            .find(|s| s.is_default)
-            .or_else(|| audio.first())
-            .map(|s| s.index)
+        self.streams_of(MediaStreamKind::Audio)
+            .find(|stream| stream.is_default)
+            .or_else(|| self.streams_of(MediaStreamKind::Audio).next())
+            .map(|stream| stream.index)
     }
 
     pub fn default_subtitle_index(&self) -> Option<i32> {
-        let subtitles = self.subtitle_streams();
-        subtitles
-            .iter()
-            .find(|s| s.is_default && !s.is_forced)
-            .map(|s| s.index)
+        self.streams_of(MediaStreamKind::Subtitle)
+            .find(|stream| stream.is_default && !stream.is_forced)
+            .map(|stream| stream.index)
+    }
+}
+
+/// `S1E4`-style label from server index numbers, shared by every item type that shows one.
+///
+/// `None` means the server reported neither number, so there is nothing honest to render.
+pub(crate) fn format_episode_label(
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+) -> Option<String> {
+    match (parent_index_number, index_number) {
+        (Some(season), Some(episode)) => Some(format!("S{season}E{episode}")),
+        (None, Some(episode)) => Some(format!("E{episode}")),
+        (Some(season), None) => Some(format!("S{season}")),
+        (None, None) => None,
     }
 }
 
@@ -428,5 +434,73 @@ mod tests {
         );
         assert!(source.video_stream().unwrap().is_hdr());
         assert_eq!(source.default_subtitle_index(), None);
+    }
+
+    #[test]
+    fn episode_labels_cover_every_index_combination() {
+        assert_eq!(
+            format_episode_label(Some(2), Some(5)).as_deref(),
+            Some("S2E5")
+        );
+        assert_eq!(format_episode_label(None, Some(5)).as_deref(), Some("E5"));
+        assert_eq!(format_episode_label(Some(2), None).as_deref(), Some("S2"));
+        assert_eq!(format_episode_label(None, None), None);
+    }
+
+    #[test]
+    fn items_without_metadata_render_an_empty_subtitle() {
+        let item = MediaItem::new("x", "Bare", MediaKind::Unknown);
+        assert_eq!(item.episode_label(), None);
+        assert_eq!(item.subtitle_line(), "");
+    }
+
+    #[test]
+    fn kinds_round_trip_through_the_wire_names() {
+        for kind in [
+            MediaKind::Movie,
+            MediaKind::Series,
+            MediaKind::Season,
+            MediaKind::Episode,
+            MediaKind::Collection,
+            MediaKind::Folder,
+            MediaKind::Unknown,
+        ] {
+            assert_eq!(MediaKind::parse(kind.as_str()), kind);
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert!(MediaKind::Series.is_container());
+        assert!(MediaKind::Folder.is_container());
+        assert!(!MediaKind::Movie.is_container());
+        assert!(!MediaKind::Unknown.is_container());
+    }
+
+    #[test]
+    fn subtitle_defaults_skip_forced_tracks_and_hdr_ignores_sdr() {
+        let mut source = MediaSource::new("src");
+        let mut forced = MediaStream::new(2, MediaStreamKind::Subtitle);
+        forced.is_default = true;
+        forced.is_forced = true;
+        let mut preferred = MediaStream::new(3, MediaStreamKind::Subtitle);
+        preferred.is_default = true;
+        let mut sdr = MediaStream::new(0, MediaStreamKind::Video);
+        sdr.video_range = Some("SDR".into());
+        source.streams = vec![sdr, forced, preferred];
+
+        assert_eq!(source.default_subtitle_index(), Some(3));
+        assert!(!source.video_stream().unwrap().is_hdr());
+        assert!(!MediaStream::new(9, MediaStreamKind::Audio).is_hdr());
+        assert_eq!(source.audio_streams().len(), 0);
+        assert_eq!(source.subtitle_streams().len(), 2);
+    }
+
+    #[test]
+    fn unnamed_streams_fall_back_to_kind_and_index() {
+        let stream = MediaStream::new(3, MediaStreamKind::Audio);
+        assert_eq!(stream.display_title(), "Audio 3");
+        assert_eq!(
+            MediaStreamKind::parse("Subtitle"),
+            MediaStreamKind::Subtitle
+        );
+        assert_eq!(MediaStreamKind::parse("Data"), MediaStreamKind::Unknown);
     }
 }

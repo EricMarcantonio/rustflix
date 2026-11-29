@@ -136,12 +136,18 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
+    /// Track menu label: title, else language, else `Track {index}`, plus `(default)`.
     pub fn label(&self) -> String {
-        self.title
+        let name = self
+            .title
             .clone()
             .or_else(|| self.language.clone())
-            .unwrap_or_else(|| format!("Track {}", self.index))
-            + if self.is_default { " (default)" } else { "" }
+            .unwrap_or_else(|| format!("Track {}", self.index));
+        if self.is_default {
+            format!("{name} (default)")
+        } else {
+            name
+        }
     }
 }
 
@@ -313,5 +319,51 @@ mod tests {
         };
         assert!(source.is_offline());
         assert_eq!(source.item_id().as_str(), "i");
+    }
+
+    #[test]
+    fn states_report_activity_and_labels() {
+        for (state, label) in [
+            (PlaybackState::Idle, "idle"),
+            (PlaybackState::Preparing, "preparing"),
+            (PlaybackState::Playing, "playing"),
+            (PlaybackState::Paused, "paused"),
+            (PlaybackState::Buffering, "buffering"),
+            (PlaybackState::Ended, "ended"),
+            (
+                PlaybackState::Failed(PlaybackFailure::fatal("boom")),
+                "failed",
+            ),
+        ] {
+            assert_eq!(state.label(), label);
+        }
+        assert!(!PlaybackState::Idle.is_active());
+        assert!(PlaybackState::Buffering.is_active());
+        assert!(!PlaybackState::Ended.is_active());
+        assert_eq!(PlaybackState::default(), PlaybackState::Idle);
+        assert_eq!(PlaybackMode::Transcode.as_str(), "Transcode");
+    }
+
+    #[test]
+    fn failures_record_whether_a_retry_can_help() {
+        assert!(!PlaybackFailure::fatal("decoder").recoverable);
+        assert!(PlaybackFailure::recoverable("stall").recoverable);
+    }
+
+    #[test]
+    fn subtitle_codec_support_is_checked_like_the_other_kinds() {
+        let caps = EngineCapabilities {
+            subtitle_codecs: vec!["subrip".into()],
+            ..EngineCapabilities::default()
+        };
+        assert!(caps.supports_subtitle_codec("SubRip"));
+        assert!(!caps.supports_subtitle_codec("ass"));
+    }
+
+    #[test]
+    fn track_selection_defaults_mean_engine_default() {
+        let tracks = TrackSelection::default();
+        assert_eq!(tracks.audio_index, None);
+        assert_eq!(tracks.subtitle_index, None);
     }
 }

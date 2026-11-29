@@ -102,7 +102,7 @@ pub type FocusId = String;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FocusGraph {
     nodes: Vec<FocusId>,
-    edges: HashMap<(FocusId, InputAction), FocusId>,
+    edges: HashMap<FocusId, HashMap<InputAction, FocusId>>,
 }
 
 impl FocusGraph {
@@ -126,12 +126,12 @@ impl FocusGraph {
         let to: FocusId = to.into();
         self.register(from.clone());
         self.register(to.clone());
-        self.edges.insert((from, action), to);
+        self.edges.entry(from).or_default().insert(action, to);
     }
 
     /// Allowed movement from `current`. Returns `None` when the move is not available.
     pub fn resolve(&self, current: &str, action: InputAction) -> Option<&FocusId> {
-        if let Some(target) = self.edges.get(&(current.to_owned(), action)) {
+        if let Some(target) = self.edges.get(current).and_then(|moves| moves.get(&action)) {
             return Some(target);
         }
         let index = self.nodes.iter().position(|node| node == current)?;
@@ -248,5 +248,41 @@ mod tests {
         assert!(LayoutMode::Touch.scale() > LayoutMode::Desktop.scale());
         assert_eq!(LayoutMode::from_platform(true, false), LayoutMode::Tv);
         assert_eq!(LayoutMode::from_platform(false, true), LayoutMode::Touch);
+    }
+
+    #[test]
+    fn actions_have_stable_names() {
+        assert_eq!(InputAction::PlayPause.as_str(), "play_pause");
+        assert_eq!(InputAction::SeekForward.as_str(), "seek_forward");
+        assert_eq!(InputAction::Fullscreen.as_str(), "fullscreen");
+    }
+
+    #[test]
+    fn relinking_an_edge_replaces_the_previous_target() {
+        let mut graph = FocusGraph::new();
+        graph.link("a", InputAction::Down, "b");
+        graph.link("a", InputAction::Down, "c");
+        assert_eq!(graph.resolve("a", InputAction::Down).unwrap(), "c");
+        // Both targets stay registered even though only one edge survives.
+        assert_eq!(graph.nodes().len(), 3);
+    }
+
+    #[test]
+    fn focus_can_be_set_without_touching_the_stack() {
+        let mut state = FocusState::default();
+        assert_eq!(state.current(), None);
+        state.focus("card");
+        assert_eq!(state.current(), Some("card"));
+        // Nothing was pushed, so popping has nothing to restore.
+        assert_eq!(state.pop_focus(), None);
+        assert_eq!(state.current(), None);
+    }
+
+    #[test]
+    fn an_empty_graph_has_nothing_to_focus() {
+        let graph = FocusGraph::new();
+        let mut state = FocusState::default();
+        assert_eq!(state.ensure_focus(&graph), None);
+        assert_eq!(state.apply(&graph, InputAction::Select), None);
     }
 }
