@@ -17,6 +17,7 @@ and its result recorded.
 | Desktop build | `cargo build -p rustflix-desktop` links |
 | CI on main | run `46218288404` success; macOS job skipped by design |
 | Repo | public (owner-approved), signed history, protected `main` |
+| Live Ferrofin lab | v1.5.3 (`11a2854…`, sha256 verified), 72-movie ffmpeg library; `cargo test -p rustflix-app-core --test live_server -- --ignored` → 2 passed / 0 failed (2026-11-29). Measured matrix in `PLATFORM_SUPPORT.md`: 16 endpoints verified, one server defect (resume state is never persisted), one token-in-URL risk in server-supplied transcode URLs |
 
 ## Active tasks
 
