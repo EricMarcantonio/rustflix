@@ -464,28 +464,22 @@ impl AppCore {
 
     /// Seasons of a series, each with its episodes in server order.
     ///
-    /// Bounded by [`MAX_SEASONS`] and [`MAX_EPISODES`] so one pathological series cannot issue an
-    /// unbounded number of requests or blow up the focus graph.
+    /// Both levels page the same way [`Self::season_episodes`] does, and both are bounded -
+    /// [`MAX_SEASONS`] seasons of at most [`MAX_EPISODES`] episodes - so one pathological series
+    /// cannot issue an unbounded number of requests or blow up the focus graph. Neither bound is
+    /// reached by asking for a single page and hoping it was the whole list.
     pub async fn series_children(
         &self,
         series_id: &ItemId,
     ) -> Result<Vec<(MediaItem, Vec<MediaItem>)>, AppError> {
-        let client = self.client()?;
-        let user_id = self.user_id()?;
-        let seasons_page = client
-            .items(&user_id, &index_ordered_query(series_id, MediaKind::Season))
+        let seasons = self
+            .fetch_children_up_to(series_id, MediaKind::Season, MAX_SEASONS)
             .await?;
-        let mut out = Vec::new();
-        for season in seasons_page.items.into_iter().take(MAX_SEASONS) {
-            let episodes_page = client
-                .items(
-                    &user_id,
-                    &index_ordered_query(&season.id, MediaKind::Episode),
-                )
+        let mut out = Vec::with_capacity(seasons.len());
+        for season in seasons {
+            let episodes = self
+                .fetch_children_up_to(&season.id, MediaKind::Episode, MAX_EPISODES)
                 .await?;
-            let episodes: Vec<MediaItem> =
-                episodes_page.items.into_iter().take(MAX_EPISODES).collect();
-            self.cache_items(&episodes).await;
             out.push((season, episodes));
         }
         Ok(out)
@@ -496,22 +490,43 @@ impl AppCore {
     /// Reads page by page up to [`MAX_EPISODES`]: one [`PAGE_SIZE`] page is not the whole season,
     /// so returning the first page alone would drop the tail of a long season without a word.
     pub async fn season_episodes(&self, season_id: &ItemId) -> Result<Vec<MediaItem>, AppError> {
-        let mut episodes: Vec<MediaItem> = Vec::new();
+        self.fetch_children_up_to(season_id, MediaKind::Episode, MAX_EPISODES)
+            .await
+    }
+
+    /// Direct children of `parent` in server order, read page by page up to `max_items`.
+    ///
+    /// The one place that turns a bounded list of children into requests: seasons of a series and
+    /// episodes of a season are the same read, so they share it instead of agreeing by hand. Every
+    /// page goes through [`Self::library_items`], so the write-through cache has one owner.
+    ///
+    /// `max_items` is a ceiling, never a target: the loop stops when [`next_page`] says there is no
+    /// page left to read, so a bound larger than the server's list returns the whole list, and a
+    /// list longer than the bound returns exactly the bound.
+    async fn fetch_children_up_to(
+        &self,
+        parent: &ItemId,
+        kind: MediaKind,
+        max_items: usize,
+    ) -> Result<Vec<MediaItem>, AppError> {
+        let mut items: Vec<MediaItem> = Vec::new();
         let mut start_index = 0;
         loop {
+            // `library_items` names its parent parameter `LibraryId`, and a season or series item
+            // is exactly what a parent is here, so the id is passed through unchanged.
             let page = self
                 .library_items(
-                    &LibraryId::new(season_id.as_str()),
-                    Some(MediaKind::Episode),
+                    &LibraryId::new(parent.as_str()),
+                    Some(kind),
                     Some((SORT_BY_INDEX, SortOrder::Ascending)),
                     start_index,
                 )
                 .await?;
-            let room = MAX_EPISODES.saturating_sub(episodes.len());
-            episodes.extend(page.items.iter().take(room).cloned());
-            match next_page(episodes.len(), &page) {
+            let room = max_items.saturating_sub(items.len());
+            items.extend(page.items.iter().take(room).cloned());
+            match next_page(max_items, items.len(), &page) {
                 Some(next) => start_index = next,
-                None => return Ok(episodes),
+                None => return Ok(items),
             }
         }
     }
@@ -748,25 +763,20 @@ fn paged_children_query(
     }
 }
 
-/// Offset of the page to read next, or `None` when the season has been read out.
+/// Offset of the page to read next, or `None` when the caller's children have been read out.
 ///
-/// Three ways to stop: [`MAX_EPISODES`] is reached, the server returned no items, or the server
-/// cannot offer a following page (short page, or the total it reported is reached). A *full* page
-/// whose total the server did not report keeps going: [`ItemsPage::has_more`] answers `false` for
-/// "unknown", so that decision rests on [`ItemsPage::next_start_index`], which only promises a
-/// page after one that could be followed by another.
-fn next_page(accumulated: usize, page: &ItemsPage) -> Option<u32> {
-    if accumulated >= MAX_EPISODES || page.items.is_empty() {
+/// `max_items` is the caller's ceiling ([`MAX_SEASONS`] for a series' seasons, [`MAX_EPISODES`] for
+/// a season's episodes), counted in items already accumulated. Three ways to stop: the ceiling is
+/// reached, the server returned no items, or the server cannot offer a following page (short
+/// page, or the total it reported is reached). A *full* page whose total the server did not report
+/// keeps going: [`ItemsPage::has_more`] answers `false` for "unknown", so that decision rests on
+/// [`ItemsPage::next_start_index`], which only promises a page after one that could be followed by
+/// another.
+fn next_page(max_items: usize, accumulated: usize, page: &ItemsPage) -> Option<u32> {
+    if accumulated >= max_items || page.items.is_empty() {
         return None;
     }
     page.next_start_index()
-}
-
-/// Children of `parent` in server order: seasons of a series, episodes of a season.
-fn index_ordered_query(parent: &ItemId, kind: MediaKind) -> ItemsQuery {
-    ItemsQuery::in_parent(parent.clone())
-        .of_types(type_filter(&[kind]))
-        .with_sort(SORT_BY_INDEX, SortOrder::Ascending)
 }
 
 /// The failure to report when no offered rendition matches what the engine can decode.
@@ -854,27 +864,53 @@ mod tests {
     #[test]
     fn paging_stops_at_the_episode_limit() {
         let endless = full_page(Some(10_000));
-        assert_eq!(next_page(MAX_EPISODES, &endless), None);
-        assert_eq!(next_page(MAX_EPISODES + 1, &endless), None);
+        assert_eq!(next_page(MAX_EPISODES, MAX_EPISODES, &endless), None);
+        assert_eq!(next_page(MAX_EPISODES, MAX_EPISODES + 1, &endless), None);
         // One short of the limit still asks for the page that fills it.
-        assert_eq!(next_page(MAX_EPISODES - 1, &endless), Some(PAGE_SIZE));
+        assert_eq!(
+            next_page(MAX_EPISODES, MAX_EPISODES - 1, &endless),
+            Some(PAGE_SIZE)
+        );
+    }
+
+    /// `series_children` pages two levels with two different ceilings; the seasons one is small
+    /// enough that the limit, not the server, is what stops it.
+    #[test]
+    fn paging_uses_the_callers_limit_not_a_fixed_one() {
+        // A series with more seasons than the cap: stop after MAX_SEASONS, before the server runs
+        // out. The same page under the episode ceiling would keep going, so the limit is what
+        // decides.
+        let many_seasons = full_page(Some(5_000));
+        assert_eq!(next_page(MAX_SEASONS, MAX_SEASONS, &many_seasons), None);
+        assert_eq!(
+            next_page(MAX_SEASONS, MAX_SEASONS - 1, &many_seasons),
+            Some(PAGE_SIZE)
+        );
+        assert_eq!(
+            next_page(MAX_EPISODES, MAX_SEASONS - 1, &many_seasons),
+            Some(PAGE_SIZE)
+        );
+        // A series that fits in one page is returned whole however small the ceiling is: the
+        // bound is a ceiling, not a target, so no season is dropped to reach it.
+        let all_seasons = page(3, 0, Some(3));
+        assert_eq!(next_page(MAX_SEASONS, 3, &all_seasons), None);
     }
 
     #[test]
     fn paging_stops_on_an_empty_page() {
         let empty = page(0, PAGE_SIZE, Some(10_000));
-        assert_eq!(next_page(0, &empty), None);
+        assert_eq!(next_page(MAX_EPISODES, 0, &empty), None);
     }
 
     #[test]
     fn paging_stops_when_the_server_has_no_more() {
         let all_in_one_page = full_page(Some(PAGE_SIZE));
         assert!(!all_in_one_page.has_more());
-        assert_eq!(next_page(0, &all_in_one_page), None);
+        assert_eq!(next_page(MAX_EPISODES, 0, &all_in_one_page), None);
 
         let short_page = page(3, 0, Some(PAGE_SIZE));
         assert!(!short_page.has_more());
-        assert_eq!(next_page(0, &short_page), None);
+        assert_eq!(next_page(MAX_EPISODES, 0, &short_page), None);
     }
 
     #[test]
@@ -882,6 +918,6 @@ mod tests {
         let unknown_total = full_page(None);
         // "Unknown" is not a claim of more, so the page shape alone has to keep the loop going.
         assert!(!unknown_total.has_more());
-        assert_eq!(next_page(0, &unknown_total), Some(PAGE_SIZE));
+        assert_eq!(next_page(MAX_EPISODES, 0, &unknown_total), Some(PAGE_SIZE));
     }
 }
