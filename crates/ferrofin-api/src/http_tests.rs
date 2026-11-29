@@ -711,6 +711,35 @@ async fn a_cross_host_redirect_is_refused() {
 }
 
 #[tokio::test]
+async fn transport_error_details_do_not_carry_the_request_url() {
+    // `reqwest` embeds the full request URL (query string included) in its error text, and that
+    // text is kept in `Connectivity.detail`, which can reach a log. The client strips it: an
+    // error detail may never echo a search term or a path back to the caller.
+    let server = MockServer::start().await;
+    server.route(
+        "GET",
+        "/Items",
+        MockResponse::text(302, "").header("Location", "https://evil.example.com/Items"),
+    );
+    let err = authed_client_for(&server)
+        .items(
+            &user(),
+            &ItemsQuery::default().search("private search term"),
+        )
+        .await
+        .expect_err("must refuse the redirect");
+    match err {
+        ApiError::Connectivity { detail, .. } => {
+            assert!(!detail.contains("searchTerm"), "{detail}");
+            assert!(!detail.contains("127.0.0.1"), "{detail}");
+            assert!(!detail.contains("evil.example.com"), "{detail}");
+            assert!(!detail.is_empty(), "the cause must survive as text");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn image_urls_and_transfer_targets_need_no_network_call() {
     let server = MockServer::start().await;
     let client = authed_client_for(&server);

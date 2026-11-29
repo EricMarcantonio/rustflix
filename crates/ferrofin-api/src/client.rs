@@ -799,10 +799,7 @@ impl FerrofinClient {
                 self.device.authorization_header(self.token.as_ref()),
             )
             .header(ACCEPT, "application/json");
-        request
-            .send()
-            .await
-            .map_err(|err| classify(operation, &err))
+        request.send().await.map_err(|err| classify(operation, err))
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -859,7 +856,7 @@ impl FerrofinClient {
         let body = response
             .text()
             .await
-            .map_err(|err| classify(operation, &err))?;
+            .map_err(|err| classify(operation, err))?;
         if !status.is_success() {
             return Err(ApiError::from_status(status.as_u16(), &path, &body));
         }
@@ -870,21 +867,26 @@ impl FerrofinClient {
 /// Maps a `reqwest` failure onto the API error enum. `reqwest` is the only crate that knows
 /// whether a timeout, a connect failure or a body error happened, so this is the only place
 /// that inspects it.
-fn classify(operation: &'static str, err: &reqwest::Error) -> ApiError {
+///
+/// The URL is stripped before the text is kept. `reqwest` embeds the full request URL — query
+/// string included — in its `Display`, so a search term would otherwise end up in
+/// [`ApiError::Connectivity`] and, through it, in a log line. Only operation names and the
+/// transport cause are kept.
+fn classify(operation: &'static str, err: reqwest::Error) -> ApiError {
     if err.is_timeout() {
         return ApiError::Timeout { operation };
     }
     ApiError::Connectivity {
         operation,
-        detail: crate::error::sanitise(&describe(err)),
+        detail: crate::error::sanitise(&describe(err.without_url())),
     }
 }
 
-/// `reqwest`'s `Display` already avoids headers; the URL inside it never contains a token
-/// because this client never puts one in a URL.
-fn describe(err: &reqwest::Error) -> String {
+/// `reqwest`'s `Display` plus its cause chain, with the request URL already removed by
+/// [`classify`].
+fn describe(err: reqwest::Error) -> String {
     let mut text = err.to_string();
-    let mut source = std::error::Error::source(err);
+    let mut source = std::error::Error::source(&err);
     while let Some(cause) = source {
         text.push_str(": ");
         text.push_str(&cause.to_string());
