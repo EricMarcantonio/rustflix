@@ -344,6 +344,40 @@ impl DownloadManager {
         options: DownloadOptions,
         resolved: ResolvedSource,
     ) -> Result<JobId, DownloadError> {
+        let options = self.effective_options(options)?;
+        let job = DownloadJob::queued(
+            server_id,
+            item.id.clone(),
+            item.name.clone(),
+            item.kind,
+            options,
+            now_unix(),
+        );
+
+        if let Some(existing) = self.duplicate_of(&job) {
+            return Ok(existing);
+        }
+
+        self.insert_new_job(&job, item, resolved).await?;
+        self.inner
+            .emit(DownloadEvent::Queued {
+                job_id: job.id,
+                item_id: job.item_id.clone(),
+                item_name: job.item_name.clone(),
+            })
+            .await;
+        self.pump().await;
+        Ok(job.id)
+    }
+
+    /// Validates the caller's options against the manager defaults.
+    ///
+    /// Rejects a rendition outside MVP scope, inherits the default destination directory when
+    /// the caller left it empty, and clamps `max_concurrent` to at least 1.
+    fn effective_options(
+        &self,
+        options: DownloadOptions,
+    ) -> Result<DownloadOptions, DownloadError> {
         if let DownloadSource::Transcoded { profile_id } = &options.source {
             return Err(DownloadError::UnsupportedSource {
                 rendition: format!("transcode:{profile_id}"),
@@ -360,45 +394,30 @@ impl DownloadManager {
             ));
         }
         options.max_concurrent = options.max_concurrent.max(1);
+        Ok(options)
+    }
 
-        let job = DownloadJob::queued(
-            server_id,
-            item.id.clone(),
-            item.name.clone(),
-            item.kind,
-            options,
-            now_unix(),
+    /// Persists a new job and puts it at the end of the queue.
+    async fn insert_new_job(
+        &self,
+        job: &DownloadJob,
+        item: &MediaItem,
+        resolved: ResolvedSource,
+    ) -> Result<(), DownloadError> {
+        self.inner.store.upsert(job).await?;
+        let mut table = self.inner.table();
+        table.order.push(job.id);
+        table.entries.insert(
+            job.id,
+            JobEntry {
+                job: job.clone(),
+                metadata: Some(item.clone()),
+                source: Some(resolved),
+                control: None,
+                final_path: None,
+            },
         );
-
-        if let Some(existing) = self.duplicate_of(&job) {
-            return Ok(existing);
-        }
-
-        self.inner.store.upsert(&job).await?;
-        {
-            let mut table = self.inner.table();
-            table.order.push(job.id);
-            table.entries.insert(
-                job.id,
-                JobEntry {
-                    job: job.clone(),
-                    metadata: Some(item.clone()),
-                    source: Some(resolved),
-                    control: None,
-                    final_path: None,
-                },
-            );
-        }
-
-        self.inner
-            .emit(DownloadEvent::Queued {
-                job_id: job.id,
-                item_id: job.item_id.clone(),
-                item_name: job.item_name.clone(),
-            })
-            .await;
-        self.pump().await;
-        Ok(job.id)
+        Ok(())
     }
 
     /// Replaces the resolved target of a job (used after a restart, before resuming).
