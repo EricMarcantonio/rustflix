@@ -6,6 +6,7 @@
 use dioxus::prelude::*;
 use rustflix_domain::format_position;
 use rustflix_domain::input::LayoutMode;
+use rustflix_domain::PlaybackState;
 
 use crate::focus::ids;
 use crate::theme;
@@ -14,18 +15,20 @@ use crate::theme;
 pub const SEEK_STEP_TICKS: i64 = 10 * rustflix_domain::time::TICKS_PER_SECOND;
 
 /// Everything the playback screen renders.
+///
+/// The controller's [`PlaybackState`] is carried as-is rather than pre-rendered into a label, so
+/// "is it playing" and "is it worth showing the player" are answered by the domain state machine
+/// instead of by matching display strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackView {
     /// Title of the playing item.
     pub title: String,
-    /// Human state label (`playing`, `paused`, `preparing`, …).
-    pub state_label: String,
+    /// Controller state.
+    pub state: PlaybackState,
     /// Current position in ticks.
     pub position_ticks: i64,
     /// Duration in ticks, when known.
     pub duration_ticks: Option<i64>,
-    /// Whether the controller is currently playing (drives the play/pause label).
-    pub is_playing: bool,
     /// Engine warning (e.g. a failed progress report), shown but not fatal.
     pub warning: Option<String>,
 }
@@ -34,10 +37,9 @@ impl Default for PlaybackView {
     fn default() -> Self {
         Self {
             title: "Nothing playing".to_owned(),
-            state_label: "idle".to_owned(),
+            state: PlaybackState::Idle,
             position_ticks: 0,
             duration_ticks: None,
-            is_playing: false,
             warning: None,
         }
     }
@@ -65,9 +67,14 @@ impl PlaybackView {
         }
     }
 
+    /// Whether the controller is playing right now (drives the play/pause label).
+    pub fn is_playing(&self) -> bool {
+        self.state == PlaybackState::Playing
+    }
+
     /// Label for the primary transport button.
     pub fn play_pause_label(&self) -> &'static str {
-        if self.is_playing {
+        if self.is_playing() {
             "Pause"
         } else {
             "Play"
@@ -140,6 +147,7 @@ pub fn playback(
         "width:{fill:.2}%;height:100%;background:{accent};",
         accent = theme::ACCENT
     );
+    let state_label = view.state.label();
 
     rsx! {
         section { style: "{page_style}",
@@ -150,7 +158,7 @@ pub fn playback(
             div { style: "{progress_outer}", div { style: "{progress_inner}" } }
             div { style: "{bar_style}",
                 span { style: "{meta_style}", "{view.time_label()}" }
-                span { style: "{meta_style}", " · {view.state_label}" }
+                span { style: "{meta_style}", " · {state_label}" }
             }
             div { style: "{bar_style}",
                 button {
@@ -189,6 +197,14 @@ pub fn playback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustflix_domain::PlaybackState;
+
+    fn view_with(state: PlaybackState) -> PlaybackView {
+        PlaybackView {
+            state,
+            ..PlaybackView::default()
+        }
+    }
 
     #[test]
     fn progress_and_labels() {
@@ -201,7 +217,7 @@ mod tests {
         assert_eq!(view.progress(), Some(0.5));
         assert_eq!(view.time_label(), "1:30 / 3:00");
         assert_eq!(view.play_pause_label(), "Play");
-        view.is_playing = true;
+        view.state = PlaybackState::Playing;
         assert_eq!(view.play_pause_label(), "Pause");
         view.position_ticks = -5;
         assert_eq!(view.progress(), Some(0.0));
@@ -210,5 +226,20 @@ mod tests {
         assert_eq!(view.time_label(), "0:00");
         view.duration_ticks = Some(0);
         assert_eq!(view.progress(), None);
+    }
+
+    #[test]
+    fn playing_is_decided_by_the_controller_state() {
+        assert!(view_with(PlaybackState::Playing).is_playing());
+        for idle in [
+            PlaybackState::Idle,
+            PlaybackState::Paused,
+            PlaybackState::Buffering,
+            PlaybackState::Preparing,
+            PlaybackState::Ended,
+        ] {
+            assert!(!view_with(idle.clone()).is_playing(), "{idle:?}");
+        }
+        assert_eq!(PlaybackView::default().state, PlaybackState::Idle);
     }
 }

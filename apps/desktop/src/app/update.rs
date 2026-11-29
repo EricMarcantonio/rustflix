@@ -51,9 +51,7 @@ pub(super) fn apply_update(mut ui: UiContext, service_update: ServiceUpdate) {
             open_details(ui, item);
         }
         ServiceUpdate::PlaybackState(Some(view)) => {
-            let active = view.state_label != "idle"
-                && view.state_label != "ended"
-                && view.state_label != "failed";
+            let active = view.state.is_active();
             ui.playback_view.set(view);
             if active && ui.nav.read().current() != Screen::Player {
                 navigate_to(ui, Screen::Player);

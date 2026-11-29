@@ -469,10 +469,9 @@ pub fn playback_view(
         .unwrap_or_else(|| "Nothing playing".to_owned());
     crate::screens::playback::PlaybackView {
         title: item_title,
-        state_label: snapshot.state.label().to_owned(),
+        state: snapshot.state,
         position_ticks: snapshot.position_ticks,
         duration_ticks: snapshot.duration_ticks,
-        is_playing: matches!(snapshot.state, rustflix_domain::PlaybackState::Playing),
         warning: snapshot.warning,
     }
 }
