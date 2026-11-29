@@ -6,7 +6,7 @@
 //!   startup [`DownloadManager::reconcile`];
 //! * [`DownloadStore`] — the persistence boundary `crates/storage` implements
 //!   ([`InMemoryStore`] for tests);
-//! * [`transfer`] / [`Transfer`] — the streamed, resumable, atomically promoted transfer used by
+//! * [`transfer()`] / [`Transfer`] — the streamed, resumable, atomically promoted transfer used by
 //!   the queue (usable on its own by tools and tests);
 //! * [`sanitize_file_name`] / [`destination_for`] — traversal-proof, client-generated paths;
 //! * [`free_space`] / [`disk_check`] — disk accounting.

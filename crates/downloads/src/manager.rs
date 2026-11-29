@@ -7,7 +7,7 @@
 //!   [`BoxFuture`]s instead of using `async fn` in the trait: an `async fn` trait method is not
 //!   dyn-compatible as of Rust 1.99, and the manager must hold `Arc<dyn DownloadStore>` so the
 //!   queue is not generic over the database.
-//! * **One worker per running job, one scheduler pass at a time.** [`DownloadManager::pump`]
+//! * **One worker per running job, one scheduler pass at a time.** The scheduler pass (`pump`)
 //!   reserves a slot (increments the active counter, moves the job to `Downloading`) before it
 //!   spawns, so a second pass can never double-start the same job.
 //! * **Every state move goes through [`crate::state::transition`].** Illegal requests are
@@ -450,37 +450,13 @@ impl DownloadManager {
 
     /// Re-queues a paused job. The caller must have a resolved source (see [`Self::set_source`]).
     pub async fn resume(&self, id: JobId) -> Result<(), DownloadError> {
-        let (state, has_source) = {
-            let table = self.inner.table();
-            let entry = table
-                .entries
-                .get(&id)
-                .ok_or(DownloadError::UnknownJob { job_id: id })?;
-            (entry.job.state, entry.source.is_some())
-        };
-        match state {
-            DownloadState::Queued | DownloadState::Downloading => Ok(()),
-            DownloadState::Paused => {
-                if !has_source {
-                    return Err(DownloadError::configuration(
-                        "the download URL must be resolved again before resuming",
-                    ));
-                }
-                let job = self
-                    .inner
-                    .apply(id, DownloadState::Queued, |_job| {})?
-                    .ok_or(DownloadError::UnknownJob { job_id: id })?;
-                self.inner.persist(&job).await;
-                self.inner
-                    .emit(DownloadEvent::StateChanged {
-                        job_id: id,
-                        state: DownloadState::Queued,
-                    })
-                    .await;
-                self.pump().await;
-                Ok(())
-            }
-            other => Err(DownloadError::InvalidTransition {
+        match self.state_and_source(id)? {
+            (DownloadState::Queued | DownloadState::Downloading, _) => Ok(()),
+            (DownloadState::Paused, false) => Err(DownloadError::configuration(
+                "the download URL must be resolved again before resuming",
+            )),
+            (DownloadState::Paused, true) => self.requeue(id, |_job| {}).await,
+            (other, _) => Err(DownloadError::InvalidTransition {
                 from: other,
                 to: DownloadState::Queued,
             }),
@@ -527,14 +503,7 @@ impl DownloadManager {
 
     /// Re-queues a failed job.
     pub async fn retry(&self, id: JobId) -> Result<(), DownloadError> {
-        let (state, has_source) = {
-            let table = self.inner.table();
-            let entry = table
-                .entries
-                .get(&id)
-                .ok_or(DownloadError::UnknownJob { job_id: id })?;
-            (entry.job.state, entry.source.is_some())
-        };
+        let (state, has_source) = self.state_and_source(id)?;
         if state != DownloadState::Failed {
             return Err(DownloadError::InvalidTransition {
                 from: state,
@@ -546,21 +515,7 @@ impl DownloadManager {
                 "the download URL must be resolved again before retrying",
             ));
         }
-        let job = self
-            .inner
-            .apply(id, DownloadState::Queued, |job| {
-                job.last_error = None;
-            })?
-            .ok_or(DownloadError::UnknownJob { job_id: id })?;
-        self.inner.persist(&job).await;
-        self.inner
-            .emit(DownloadEvent::StateChanged {
-                job_id: id,
-                state: DownloadState::Queued,
-            })
-            .await;
-        self.pump().await;
-        Ok(())
+        self.requeue(id, |job| job.last_error = None).await
     }
 
     /// Drops the job from the queue.
@@ -790,6 +745,36 @@ impl DownloadManager {
             .values()
             .find(|entry| blocks_duplicates(entry.job.state) && entry.job.dedupe_key() == key)
             .map(|entry| entry.job.id)
+    }
+
+    /// Current state of `id`, plus whether a resolved source is available for it.
+    fn state_and_source(&self, id: JobId) -> Result<(DownloadState, bool), DownloadError> {
+        let table = self.inner.table();
+        let entry = table
+            .entries
+            .get(&id)
+            .ok_or(DownloadError::UnknownJob { job_id: id })?;
+        Ok((entry.job.state, entry.source.is_some()))
+    }
+
+    /// Moves a validated job back to `Queued`, persists it, announces it and pumps the queue.
+    async fn requeue<F>(&self, id: JobId, change: F) -> Result<(), DownloadError>
+    where
+        F: FnOnce(&mut DownloadJob),
+    {
+        let job = self
+            .inner
+            .apply(id, DownloadState::Queued, change)?
+            .ok_or(DownloadError::UnknownJob { job_id: id })?;
+        self.inner.persist(&job).await;
+        self.inner
+            .emit(DownloadEvent::StateChanged {
+                job_id: id,
+                state: DownloadState::Queued,
+            })
+            .await;
+        self.pump().await;
+        Ok(())
     }
 
     fn state_and_control(
