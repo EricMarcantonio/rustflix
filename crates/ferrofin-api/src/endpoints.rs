@@ -29,6 +29,10 @@ pub enum RouteStyle {
     Legacy,
 }
 
+/// Query parameter every user-scoped route sends (or, on the legacy paths, carries in the path
+/// segment instead). Spelled once so a typo cannot produce a silently dropped filter.
+const USER_ID_PARAM: &str = "userId";
+
 /// Sort direction for `sortOrder`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortOrder {
@@ -117,7 +121,8 @@ impl ItemsQuery {
 
     /// The `(key, value)` pairs sent to the server, in a stable order.
     pub fn to_pairs(&self, user_id: &UserId) -> Vec<(String, String)> {
-        let mut pairs: Vec<(String, String)> = vec![("userId".to_owned(), user_id.to_string())];
+        let mut pairs: Vec<(String, String)> =
+            vec![(USER_ID_PARAM.to_owned(), user_id.to_string())];
         let mut push = |key: &str, value: String| pairs.push((key.to_owned(), value));
         if let Some(parent_id) = &self.parent_id {
             push("parentId", parent_id.to_string());
@@ -161,6 +166,16 @@ impl ItemsQuery {
 
 fn bool_param(value: bool) -> String {
     if value { "true" } else { "false" }.to_owned()
+}
+
+/// Drops the `userId` query pair, for the legacy routes that carry the user in the path
+/// segment. Matching on the key (rather than slicing the pair list) keeps the call site honest
+/// if a parameter is ever added in front of `userId`.
+fn without_user_param(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    pairs
+        .into_iter()
+        .filter(|(key, _)| key != USER_ID_PARAM)
+        .collect()
 }
 
 /// Parses and validates a user-supplied server address into an API root.
@@ -274,7 +289,7 @@ pub fn user_views(base: &Url, style: RouteStyle, user_id: &UserId) -> Result<Url
     match style {
         RouteStyle::Modern => Ok(with_pairs(
             endpoint(base, &["UserViews"])?,
-            &[("userId".to_owned(), user_id.to_string())],
+            &[(USER_ID_PARAM.to_owned(), user_id.to_string())],
         )),
         RouteStyle::Legacy => endpoint(base, &["Users", user_id.as_str(), "Views"]),
     }
@@ -292,16 +307,10 @@ pub fn items(
         RouteStyle::Modern => Ok(with_pairs(endpoint(base, &["Items"])?, &pairs)),
         // The legacy form carries the user in the path; the `userId` pair is dropped so the
         // request shape matches what a 10.8 server expected.
-        RouteStyle::Legacy => {
-            let legacy_pairs: Vec<(String, String)> = pairs
-                .into_iter()
-                .filter(|(key, _)| key != "userId")
-                .collect();
-            Ok(with_pairs(
-                endpoint(base, &["Users", user_id.as_str(), "Items"])?,
-                &legacy_pairs,
-            ))
-        }
+        RouteStyle::Legacy => Ok(with_pairs(
+            endpoint(base, &["Users", user_id.as_str(), "Items"])?,
+            &without_user_param(pairs),
+        )),
     }
 }
 
@@ -313,7 +322,7 @@ pub fn latest_items(
     parent_id: Option<&ItemId>,
     limit: Option<u32>,
 ) -> Result<Url, ApiError> {
-    let mut pairs = vec![("userId".to_owned(), user_id.to_string())];
+    let mut pairs = vec![(USER_ID_PARAM.to_owned(), user_id.to_string())];
     if let Some(parent_id) = parent_id {
         pairs.push(("parentId".to_owned(), parent_id.to_string()));
     }
@@ -324,7 +333,7 @@ pub fn latest_items(
         RouteStyle::Modern => Ok(with_pairs(endpoint(base, &["Items", "Latest"])?, &pairs)),
         RouteStyle::Legacy => Ok(with_pairs(
             endpoint(base, &["Users", user_id.as_str(), "Items", "Latest"])?,
-            &pairs[1..],
+            &without_user_param(pairs),
         )),
     }
 }
@@ -350,7 +359,7 @@ pub fn resume_items(
         )),
         RouteStyle::Legacy => Ok(with_pairs(
             endpoint(base, &["Users", user_id.as_str(), "Items", "Resume"])?,
-            &pairs[1..],
+            &without_user_param(pairs),
         )),
     }
 }
@@ -362,7 +371,7 @@ pub fn item_details(
     user_id: &UserId,
     item_id: &ItemId,
 ) -> Result<Url, ApiError> {
-    let pairs = [("userId".to_owned(), user_id.to_string())];
+    let pairs = [(USER_ID_PARAM.to_owned(), user_id.to_string())];
     match style {
         RouteStyle::Modern => Ok(with_pairs(
             endpoint(base, &["Items", item_id.as_str()])?,
@@ -383,7 +392,7 @@ pub fn item_details(
 pub fn special_features(base: &Url, user_id: &UserId, item_id: &ItemId) -> Result<Url, ApiError> {
     Ok(with_pairs(
         endpoint(base, &["Items", item_id.as_str(), "SpecialFeatures"])?,
-        &[("userId".to_owned(), user_id.to_string())],
+        &[(USER_ID_PARAM.to_owned(), user_id.to_string())],
     ))
 }
 
@@ -395,7 +404,7 @@ pub fn favorite_item(
     user_id: &UserId,
     item_id: &ItemId,
 ) -> Result<Url, ApiError> {
-    let pairs = [("userId".to_owned(), user_id.to_string())];
+    let pairs = [(USER_ID_PARAM.to_owned(), user_id.to_string())];
     match style {
         RouteStyle::Modern => Ok(with_pairs(
             endpoint(base, &["UserFavoriteItems", item_id.as_str()])?,
@@ -416,7 +425,7 @@ pub fn played_item(
     user_id: &UserId,
     item_id: &ItemId,
 ) -> Result<Url, ApiError> {
-    let pairs = [("userId".to_owned(), user_id.to_string())];
+    let pairs = [(USER_ID_PARAM.to_owned(), user_id.to_string())];
     match style {
         RouteStyle::Modern => Ok(with_pairs(
             endpoint(base, &["UserPlayedItems", item_id.as_str()])?,
