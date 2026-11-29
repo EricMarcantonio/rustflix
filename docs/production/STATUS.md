@@ -26,6 +26,12 @@ and its result recorded.
 | P3-B playback engine + fixtures | #6 | `prod/playback-engine` | `.agent-worktrees/prod-playback` | playback agent | adapter compiles, capability probe, ADR evidence, licensing decision recorded |
 | P5-A test harness | #7 | `prod/test-harness` | `.agent-worktrees/prod-test-harness` | platform agent | query-aware mock + fault injection + tests |
 
+## Coordinator work in flight
+
+| Task | Issue | Branch | State |
+|---|---|---|---|
+| P6 security/supply-chain gates | #8 | `ci/security-gates` | PR open, gates being exercised in CI |
+
 ## Blockers
 
 - **Owner decision required (P3-B):** libmpv is GPLv2+ by default. Shipping it makes the distributed
