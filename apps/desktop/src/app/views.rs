@@ -148,6 +148,8 @@ pub(super) fn settings_view(ui: UiContext) -> Element {
 /// Playback surface. The view model comes from the last service poll.
 pub(super) fn player_view(ui: UiContext, service: Service) -> Element {
     let view = (ui.playback_view)();
+    let is_playing = view.is_playing();
+    let position_ticks = view.position_ticks;
     let pause_service = service.clone();
     let seek_back_service = service.clone();
     let seek_forward_service = service.clone();
@@ -160,17 +162,17 @@ pub(super) fn player_view(ui: UiContext, service: Service) -> Element {
             focus_id: ui.focus_id(),
             layout: ui.layout(),
             on_play_pause: move |_| {
-                if view.is_playing {
+                if is_playing {
                     pause_service.send(ServiceRequest::Pause);
                 } else {
                     pause_service.send(ServiceRequest::Resume);
                 }
             },
             on_seek_back: move |delta: i64| {
-                seek_back_service.send(ServiceRequest::SeekTo((view.position_ticks + delta).max(0)))
+                seek_back_service.send(ServiceRequest::SeekTo((position_ticks + delta).max(0)))
             },
             on_seek_forward: move |delta: i64| {
-                seek_forward_service.send(ServiceRequest::SeekTo(view.position_ticks + delta))
+                seek_forward_service.send(ServiceRequest::SeekTo(position_ticks + delta))
             },
             on_stop: move |_| stop_service.send(ServiceRequest::Stop),
             on_back: move |_| {
